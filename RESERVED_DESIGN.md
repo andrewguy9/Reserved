@@ -10,7 +10,7 @@
 4. **Daemon** — a lightweight process that holds the resource ledger in memory, grants/rejects reservation requests, and releases them when connections close. State is lost on restart.
 5. **Optional status API** — an HTTP endpoint and `reserve-status` CLI for operators to inspect current device capacity and active reservations.
 6. **Convenience wrapper** — a `reserve` command that wraps any non-reservation-aware program, acquiring a reservation and exec'ing the target command under it.
-7. **Config generator** — `reserved-generate-config` writes the hardware config from what torch detects, so CUDA cards are named by GPU UUID without hand-editing.
+7. **Config generator** — `reserved-generate-config` writes CUDA capacity from torch and CPU capacity from the OS, so CUDA cards are named by GPU UUID and the CPU has a configurable system RAM budget.
 
 ---
 
@@ -42,7 +42,17 @@ Optionally serves an HTTP endpoint for monitoring (`--http PORT`).
 reserve train type=cuda,ram=30720 -- python train.py
 ```
 
-**`reserved-generate-config`** — detects the hardware torch can see and prints a `reserved.json` for it. CUDA cards are named by GPU UUID with their memory and multiprocessor count filled in.
+**`reserved-generate-config`** — prints a `reserved.json` containing the CUDA
+cards torch can see and one `cpu` device. CUDA cards are named by GPU UUID with
+their memory and multiprocessor count filled in. The CPU uses the OS-reported
+logical CPU count for compute units and 80% of total system RAM, rounded down
+to whole MiB. The default leaves headroom for the OS and other applications.
+`--cpu-ram-fraction 0.75` selects 75% of system RAM; `--gpu-ram-fraction` separately
+scales CUDA memory and keeps its `1.0` default. Both accept fractions in `(0, 1]`.
+These are host capacities; container limits and CPU affinity need manual budget
+adjustments. PyTorch must be installed, with CUDA support for NVIDIA detection.
+With no visible CUDA cards the generator emits just the CPU; Metal devices
+still need to be added by hand.
 
 **`reserve-status`** — prints the current state of all devices and active reservations. Accepts `--json` for scripting.
 
@@ -94,7 +104,7 @@ Each device has:
 - `name` — unique physical identifier, returned in grants and set as `RESERVED_DEVICE`
 - `type` — `cuda`, `metal`, or `cpu`
 - `ram_mb` — total reservable RAM. For CUDA devices this is VRAM; for Metal this is unified memory; for CPU this is system RAM. Multiple reservations can share a device as long as combined usage fits.
-- `compute_units` — optional opaque budget. No physical unit is implied; the meaning is a convention between the operator and callers. The generator fills in the GPU's streaming multiprocessor count.
+- `compute_units` — optional opaque budget. The meaning is a convention between the operator and callers. The generator uses streaming multiprocessor counts for CUDA and logical core counts for CPU.
 
 A device is exactly these fields. There is no free-form label: nothing a caller could ask for is left implicit.
 
@@ -858,7 +868,7 @@ reserved/
   bin/
     reserve.py          # CLI: constraint solver + exec wrapper
     reserve_status.py   # CLI: status query
-    generate_config.py  # CLI: config from the hardware torch detects
+    generate_config.py  # CLI: CUDA config from torch, CPU config from the OS
 ```
 
 ### Functional Core (`core.py`)
