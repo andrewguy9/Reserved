@@ -123,12 +123,28 @@ verification using [INSTALL.md](INSTALL.md).
 
 CUDA devices are named by GPU UUID, exactly as `nvidia-smi -L` prints it, so a
 name identifies one specific card regardless of driver enumeration order.
-`reserved-generate-config` writes this config for the CUDA cards torch can see,
+`reserved-generate-config` writes a config for the CUDA cards torch can see,
 with each card's memory as `ram_mb` and its multiprocessor count as `compute_units`.
+It also adds a `cpu` device with the OS-reported logical CPU count as
+`compute_units` and 80% of total system RAM as `ram_mb`, rounded down to whole
+MiB. This leaves 20% outside the CPU reservation budget for the OS and other
+applications. Set `--cpu-ram-fraction` to choose a different share; for example,
+`0.75` means 75%. `--gpu-ram-fraction` controls CUDA memory separately
+and defaults to `1.0`. Both fractions must be in `(0, 1]`.
 
 Create `~/.config/reserved` with `mkdir -p ~/.config/reserved` and save the JSON
 as `reserved.json` there (or pass `--config PATH`). Adapt the devices and budgets
 to your hardware. For a CPU-only check, copy [examples/cpu.json](examples/cpu.json).
+To generate a config with 75% of system RAM and 90% of each CUDA card's memory:
+
+```bash
+reserved-generate-config --cpu-ram-fraction 0.75 --gpu-ram-fraction 0.9 > ~/.config/reserved/reserved.json
+```
+
+The generator requires PyTorch to be installed, with CUDA support to detect
+NVIDIA GPUs. If torch sees no CUDA cards, the config contains just the CPU.
+Metal devices still need to be added by hand. CPU detection uses host totals,
+so adjust the generated budgets yourself for container limits or CPU affinity.
 
 **2. Start the daemon:**
 

@@ -298,6 +298,16 @@ reserved/
     generate_config.py # reserved-generate-config: config from detected hardware
 ```
 
+`generate_config.py` combines CUDA properties from torch with CPU capacity
+from the OS. It emits one `cpu` record whose compute units are the logical
+CPU count (`os.cpu_count()`), and whose RAM budget is 80% of total system RAM
+(`SC_PHYS_PAGES` times `SC_PAGE_SIZE`), rounded down to whole MiB. The generator
+accepts `--cpu-ram-fraction` in `(0, 1]` to change that share independently of
+CUDA's `--gpu-ram-fraction` (default `1.0`). Missing or invalid CPU capacity is an
+error; no partial config is printed. These are host totals, without adjustments
+for container limits or CPU affinity. Detection and budget selection stay in
+the generator; the daemon consumes the same explicit device config as before.
+
 ### Language boundaries
 
 The constraint language never crosses a process boundary. `DeviceConstraint` and the solver classes are in-process Python objects only — never serialized. Only explicit requests of `DeviceAllocation` records hit the wire. `protocol.py` never touches constraint types.

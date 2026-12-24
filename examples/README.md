@@ -40,10 +40,14 @@ streaming multiprocessor count from torch's device properties. It names the
 devices `cuda:GPU-<uuid>`, sets `ram_mb` to the card's memory in MiB, and sets
 `compute_units` to its multiprocessor count (84 on an RTX A6000). A UUID names
 one specific card, so no device-ordering setting is needed. Pass
-`--ram-fraction 0.9` to commit only part of each card's memory; budgets are
+`--gpu-ram-fraction 0.9` to commit only part of each card's memory; budgets are
 entries in the reservation ledger and should reflect the memory you can commit
 to participating workloads. Use the generated names in the `reserve` commands
 below.
+
+The generator also adds a `cpu` device with logical cores as `compute_units`
+and 80% of total system RAM as `ram_mb`. Pass `--cpu-ram-fraction 0.75` to use
+75% of system RAM instead; this does not change CUDA memory budgets.
 
 In the first terminal, start a demo daemon. Use [cuda.json](cuda.json) for one
 card or substitute [cuda_dual.json](cuda_dual.json) for two cards. Stop the demo
