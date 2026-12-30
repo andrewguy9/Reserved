@@ -26,7 +26,7 @@ import threading
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from reserved import protocol
 from reserved.core import DeviceAllocation, ReserveRequest, cuda_uuid
@@ -65,15 +65,17 @@ class DeviceConstraint:
 
     Every field given narrows the choice. ``type`` must match the device's
     configured type, ``name`` pins one physical device, and ``ram_mb`` and
-    ``compute_units`` must fit in its available capacity. The solver turns
-    each constraint into a DeviceAllocation naming the chosen device.
+    ``compute_units`` must fit in its available capacity. Each amount is a
+    non-negative integer or ``"*"`` for the device's full configured capacity
+    of that resource. Omitted amounts remain zero. The solver turns each
+    constraint into a DeviceAllocation with explicit integer amounts.
     ``extra_fields`` retains unrecognized fields; the built-in solvers cannot
     satisfy them and reject the constraint rather than ignore them.
     """
     type: str | None = None
     name: str | None = None
-    ram_mb: int = 0
-    compute_units: int = 0
+    ram_mb: int | Literal["*"] = 0
+    compute_units: int | Literal["*"] = 0
     extra_fields: dict[str, str] = field(default_factory=dict)
 
     def __init__(
@@ -81,10 +83,15 @@ class DeviceConstraint:
         type: str | None = None,
         *,
         name: str | None = None,
-        ram_mb: int = 0,
-        compute_units: int = 0,
+        ram_mb: int | Literal["*"] = 0,
+        compute_units: int | Literal["*"] = 0,
         extra_fields: Mapping[str, str] | None = None,
     ) -> None:
+        for field, value in (("ram_mb", ram_mb), ("compute_units", compute_units)):
+            if value != "*" and (
+                not isinstance(value, int) or isinstance(value, bool) or value < 0
+            ):
+                raise ValueError(f"{field} must be a non-negative integer or '*'")
         self.type = type
         self.name = name
         self.ram_mb = ram_mb

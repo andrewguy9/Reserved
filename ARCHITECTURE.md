@@ -44,6 +44,17 @@ solvers treat a constraint with extra fields as unsatisfiable: they cannot turn
 those fields into supported allocations. They reject the whole request before
 submission, leaving device status and caller-owned constraints unchanged.
 
+Resource amounts accept non-negative integers or `"*"`. A wildcard expands
+to each candidate device's configured total for that resource before checking
+eligibility. The selected device's resolved integer amounts are emitted in
+the allocation and subtracted from simulated availability, including across
+reservations in the same request. Later claims must still fit. RAM and compute
+resolve independently; omitted amounts remain zero, and a zero configured
+budget expands to zero. Ranking stays the same after filtering. The CLI accepts
+the same wildcard through both resource aliases; Python callers pass `"*"` to
+`DeviceConstraint`. The daemon receives only explicit integers and re-checks
+current capacity when granting, so a stale status snapshot can still be rejected.
+
 ### Constraint solvers
 
 | Solver | Behaviour | Default |
@@ -303,6 +314,16 @@ reserved/
     reserve_status.py  # CLI: status query
     generate_config.py # reserved-generate-config: config from detected hardware
 ```
+
+`generate_config.py` combines CUDA properties from torch with CPU capacity
+from the OS. It emits one `cpu` record whose compute units are the logical
+CPU count (`os.cpu_count()`), and whose RAM budget is 80% of total system RAM
+(`SC_PHYS_PAGES` times `SC_PAGE_SIZE`), rounded down to whole MiB. The generator
+accepts `--cpu-ram-fraction` in `(0, 1]` to change that share independently of
+CUDA's `--gpu-ram-fraction` (default `1.0`). Missing or invalid CPU capacity is an
+error; no partial config is printed. These are host totals, without adjustments
+for container limits or CPU affinity. Detection and budget selection stay in
+the generator; the daemon consumes the same explicit device config as before.
 
 ### Language boundaries
 

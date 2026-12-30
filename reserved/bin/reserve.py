@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Literal
 
 # Ensure the package is importable when run from the repo root.
 _here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -42,17 +43,27 @@ Options:
 DEVICE format: comma-separated key=value pairs. Each DEVICE is a constraint
 the solver resolves to one allocation; name= pins a specific device.
     type=TYPE        Device type (cuda, metal, cpu)
-    ram=MB           RAM in MB (alias for ram_mb)
-    compute=N        Compute units (alias for compute_units)
+    ram=MB|*         RAM in MB, or full configured RAM (alias for ram_mb)
+    compute=N|*      Compute units, or full configured budget (alias for compute_units)
     name=NAME        Pin to a physical device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
     Other fields are retained but cannot be satisfied by the built-in solvers.
 
 Examples:
     reserve train type=cuda,ram=8192 -- python train.py
+    reserve train 'type=cuda,ram=*,compute=*' -- python train.py
     reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
     reserve dist name=cuda:GPU-...80 name=cuda:GPU-...81 -- python dist.py
 """
+
+
+def _parse_resource_amount(value: str, field: str) -> int | Literal["*"]:
+    if value == "*":
+        return "*"
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"{field} must be a non-negative integer or '*'") from None
 
 
 def parse_device_spec(spec: str) -> DeviceConstraint:
@@ -67,16 +78,21 @@ def parse_device_spec(spec: str) -> DeviceConstraint:
         key, _, value = part.partition("=")
         fields[key.strip()] = value.strip()
 
-    return DeviceConstraint(
-        type=fields.get("type"),
-        name=fields.get("name"),
-        ram_mb=int(fields.get("ram", fields.get("ram_mb", 0))),
-        compute_units=int(fields.get("compute", fields.get("compute_units", 0))),
-        extra_fields={
-            key: value for key, value in fields.items()
-            if key not in {"type", "name", "ram", "ram_mb", "compute", "compute_units"}
-        },
-    )
+    try:
+        return DeviceConstraint(
+            type=fields.get("type"),
+            name=fields.get("name"),
+            ram_mb=_parse_resource_amount(fields.get("ram", fields.get("ram_mb", "0")), "ram_mb"),
+            compute_units=_parse_resource_amount(
+                fields.get("compute", fields.get("compute_units", "0")), "compute_units",
+            ),
+            extra_fields={
+                key: value for key, value in fields.items()
+                if key not in {"type", "name", "ram", "ram_mb", "compute", "compute_units"}
+            },
+        )
+    except ValueError as exc:
+        usage_error(str(exc))
 
 
 def build_reserve_request(

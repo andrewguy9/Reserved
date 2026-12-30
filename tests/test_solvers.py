@@ -6,6 +6,7 @@ from copy import deepcopy
 
 import pytest
 
+from reserved.core import DeviceAllocation
 from reserved.sdk.client import DeviceConstraint
 from reserved.sdk.solvers import ConsolidateSolver, SpreadSolver
 
@@ -208,3 +209,127 @@ class TestSpreadSolver:
         """DeviceConstraint with type=None should match any device type."""
         req = self._solve([("job", [DeviceConstraint(None)])])
         assert req.reservations[0].allocations[0].name is not None
+
+
+@pytest.fixture(params=[ConsolidateSolver, SpreadSolver])
+def solver(request):
+    return request.param()
+
+
+@pytest.mark.parametrize("unknown_value", ["512", "*"])
+def test_unknown_fields_make_a_wildcard_request_unsatisfiable(solver, unknown_value):
+    devices = deepcopy(DEVICES)
+    constraints = [
+        DeviceConstraint("cpu", ram_mb=256),
+        DeviceConstraint(
+            "cuda", ram_mb="*", compute_units="*", extra_fields={"rma": unknown_value},
+        ),
+    ]
+    original_constraints = deepcopy(constraints)
+
+    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
+        solver.solve([("job", constraints)], devices)
+
+    assert devices == DEVICES
+    assert constraints == original_constraints
+
+
+def test_wildcards_resolve_each_candidates_totals_before_ranking(solver):
+    devices = [
+        dict(DEVICES[0], compute_units=12, available_compute_units=12),
+        DEVICES[1],  # The most occupied device cannot satisfy a full-capacity claim.
+        dict(DEVICES[2], compute_units=34, available_compute_units=34),
+    ]
+    original_devices = deepcopy(devices)
+    constraint = DeviceConstraint("cuda", ram_mb="*", compute_units="*")
+
+    req = solver.solve([("job", [constraint])], devices)
+
+    expected = (
+        DeviceAllocation(DEVICES[0]["name"], 24576, 12)
+        if isinstance(solver, ConsolidateSolver)
+        else DeviceAllocation(DEVICES[2]["name"], 49152, 34)
+    )
+    assert req.reservations[0].allocations == (expected,)
+    assert devices == original_devices
+    assert constraint == DeviceConstraint("cuda", ram_mb="*", compute_units="*")
+
+
+@pytest.mark.parametrize("amounts, expected", [
+    ({"ram_mb": "*", "compute_units": "*"}, (24576, 100)),
+    ({"ram_mb": "*", "compute_units": 12}, (24576, 12)),
+    ({"ram_mb": 1234, "compute_units": "*"}, (1234, 100)),
+    ({"ram_mb": "*"}, (24576, 0)),
+    ({"compute_units": "*"}, (0, 100)),
+    ({}, (0, 0)),
+])
+def test_named_wildcards_and_numeric_or_omitted_amounts(solver, amounts, expected):
+    name = DEVICES[0]["name"]
+    constraint = DeviceConstraint(name=name, **amounts)
+
+    req = solver.solve([("job", [constraint])], DEVICES)
+
+    assert req.reservations[0].allocations == (DeviceAllocation(name, *expected),)
+
+
+@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
+def test_wildcard_requires_total_capacity_even_when_some_capacity_is_free(solver, resource):
+    device = dict(DEVICES[0])
+    device[f"available_{resource}"] -= 1
+    original_device = dict(device)
+    constraint = DeviceConstraint(name=device["name"], **{resource: "*"})
+
+    with pytest.raises(ValueError, match="no device satisfies"):
+        solver.solve([("job", [constraint])], [device])
+
+    assert device == original_device
+    assert getattr(constraint, resource) == "*"
+
+
+@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
+@pytest.mark.parametrize("amounts", [("*", "*"), (1, "*"), ("*", 1)])
+@pytest.mark.parametrize("separate_reservations", [False, True])
+def test_wildcards_account_for_other_claims_in_the_request(
+    solver, resource, amounts, separate_reservations,
+):
+    constraints = [
+        DeviceConstraint(name=DEVICES[0]["name"], **{resource: amount})
+        for amount in amounts
+    ]
+    specs = (
+        [("first", constraints[:1]), ("second", constraints[1:])]
+        if separate_reservations else [("job", constraints)]
+    )
+    original_devices = deepcopy(DEVICES)
+
+    with pytest.raises(ValueError, match="no device satisfies"):
+        solver.solve(specs, DEVICES)
+
+    assert DEVICES == original_devices
+
+
+def test_two_full_capacity_reservations_use_different_devices(solver):
+    constraint = DeviceConstraint("cuda", ram_mb="*", compute_units="*")
+
+    req = solver.solve([("first", [constraint]), ("second", [constraint])], DEVICES)
+
+    assert {r.allocations[0] for r in req.reservations} == {
+        DeviceAllocation(DEVICES[0]["name"], 24576, 100),
+        DeviceAllocation(DEVICES[2]["name"], 49152, 100),
+    }
+    assert [r.label for r in req.reservations] == ["first", "second"]
+
+
+def test_wildcard_on_a_zero_capacity_resource_resolves_to_zero(solver):
+    req = solver.solve([
+        ("job", [DeviceConstraint(name="cpu", ram_mb="*", compute_units="*")]),
+    ], DEVICES)
+
+    assert req.reservations[0].allocations == (DeviceAllocation("cpu", 65536, 0),)
+
+
+def test_wildcards_preserve_name_and_type_filters(solver):
+    with pytest.raises(ValueError, match="no device satisfies"):
+        solver.solve([
+            ("job", [DeviceConstraint("cpu", name=DEVICES[0]["name"], ram_mb="*")]),
+        ], DEVICES)
