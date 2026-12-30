@@ -34,6 +34,14 @@ def test_parse_device_spec_rejects_fields_without_key_value_shape():
         parse_device_spec("type=cuda,ram")
 
 
+def test_parse_device_spec_preserves_unknown_fields():
+    constraint = parse_device_spec("type=cpu,ram=512,rma=256,other=,zero=0")
+
+    assert constraint == DeviceConstraint(
+        "cpu", ram_mb=512, extra_fields={"rma": "256", "other": "", "zero": "0"},
+    )
+
+
 @pytest.mark.parametrize("argv, message", [
     (["job", "--"], "no command specified"),
     (["job", "--solver=invalid", "--", "true"], "--solver must be"),

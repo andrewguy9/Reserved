@@ -2,6 +2,8 @@
 Tests for reserved/sdk/solvers.py — constraint solvers.
 """
 
+from copy import deepcopy
+
 import pytest
 
 from reserved.sdk.client import DeviceConstraint
@@ -42,6 +44,23 @@ DEVICES = [
         "available_compute_units": 0,
     },
 ]
+
+
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+@pytest.mark.parametrize("value", ["512", "0", ""])
+def test_unknown_fields_make_the_whole_request_unsatisfiable(solver, value):
+    devices = deepcopy(DEVICES)
+    constraints = [
+        DeviceConstraint("cpu", ram_mb=256),
+        DeviceConstraint("cpu", extra_fields={"rma": value}),
+    ]
+    original_constraints = deepcopy(constraints)
+
+    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
+        solver.solve([("job", constraints)], devices)
+
+    assert devices == DEVICES
+    assert constraints == original_constraints
 
 
 class TestConsolidateSolver:

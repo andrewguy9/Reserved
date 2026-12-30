@@ -169,9 +169,14 @@ Each `DEVICE` is one allocation in the reservation, written as comma-separated f
 | Field | Effect |
 | --- | --- |
 | `type=TYPE` | Device type: `cuda`, `metal`, or `cpu` |
-| `ram=MB` | Minimum available RAM in MB |
-| `compute=N` | Minimum available compute units |
+| `ram=MB` or `ram_mb=MB` | Minimum available RAM in MB |
+| `compute=N` or `compute_units=N` | Minimum available compute units |
 | `name=NAME` | Pin to a physical device by its configured name |
+
+Every supplied field must be satisfied. Other field names survive parsing, but
+the built-in solvers reject them as unsatisfiable. For example,
+`reserve typo type=cpu,rma=512 -- true` exits 1 without acquiring a reservation
+or running `true`; it does not silently reserve zero memory.
 
 ```bash
 # Any CUDA device

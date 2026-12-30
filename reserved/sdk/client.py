@@ -9,7 +9,7 @@ Public API:
   Reservation.popen_python(env_dir, module, *args, **kwargs)  # python -P -m from another environment
   Reservation.child_env(base_env)     # launcher variables for such a child
   Reservation.lease_fd                # descriptor for a custom launcher
-  DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)
+  DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0, extra_fields=None)
   torch_device(allocation)   # PyTorch device for one granted DeviceAllocation
   torch_cuda_uuid(properties)  # GPU-<uuid> of a torch CUDA device
 """
@@ -25,7 +25,7 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from reserved import protocol
@@ -67,11 +67,14 @@ class DeviceConstraint:
     configured type, ``name`` pins one physical device, and ``ram_mb`` and
     ``compute_units`` must fit in its available capacity. The solver turns
     each constraint into a DeviceAllocation naming the chosen device.
+    ``extra_fields`` retains unrecognized fields; the built-in solvers cannot
+    satisfy them and reject the constraint rather than ignore them.
     """
     type: str | None = None
     name: str | None = None
     ram_mb: int = 0
     compute_units: int = 0
+    extra_fields: dict[str, str] = field(default_factory=dict)
 
     def __init__(
         self,
@@ -80,11 +83,13 @@ class DeviceConstraint:
         name: str | None = None,
         ram_mb: int = 0,
         compute_units: int = 0,
+        extra_fields: Mapping[str, str] | None = None,
     ) -> None:
         self.type = type
         self.name = name
         self.ram_mb = ram_mb
         self.compute_units = compute_units
+        self.extra_fields = dict(extra_fields) if extra_fields is not None else {}
 
 
 # ---------------------------------------------------------------------------

@@ -142,7 +142,14 @@ constraint: type=cuda  compute_units=40
 constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192   # a name pins one physical device
 ```
 
-A constraint has exactly four fields: `type`, `name`, `ram_mb`, and `compute_units`. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+A constraint has four supported fields: `type`, `name`, `ram_mb`, and `compute_units`. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+
+The CLI accepts `ram` and `compute` as aliases for `ram_mb` and `compute_units`.
+It preserves other fields in `DeviceConstraint.extra_fields` rather than dropping
+them. Neither built-in solver can satisfy such fields, so solving fails for the
+entire request before acquiring any reservation. Permissive parsing must not
+weaken a caller's requirements: `type=cpu,rma=512` must fail instead of becoming
+a zero-memory allocation.
 
 ### Constraint Solvers
 
@@ -699,9 +706,13 @@ checkpoint, lora = req.acquire()
 
 Label is required and positional. Every other positional argument is a `DeviceConstraint`; anything else is a `TypeError`. All allocations share the same lease fd and are released together.
 
-**`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)`**
+**`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0, extra_fields=None)`**
 
 Every field is optional. `type` may be omitted (`None`) to match any device type; `name` pins one physical device; `ram_mb` and `compute_units` must fit in the device's available capacity.
+
+`extra_fields` is a mapping of unrecognized field names to string values. The
+constraint copies the mapping. The built-in solvers reject constraints with any
+extra field, even when its value is empty or zero.
 
 **`Reservation` fields and methods after `acquire()`:**
 

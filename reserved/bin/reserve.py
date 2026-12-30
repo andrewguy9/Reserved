@@ -46,6 +46,7 @@ the solver resolves to one allocation; name= pins a specific device.
     compute=N        Compute units (alias for compute_units)
     name=NAME        Pin to a physical device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
+    Other fields are retained but cannot be satisfied by the built-in solvers.
 
 Examples:
     reserve train type=cuda,ram=8192 -- python train.py
@@ -71,6 +72,10 @@ def parse_device_spec(spec: str) -> DeviceConstraint:
         name=fields.get("name"),
         ram_mb=int(fields.get("ram", fields.get("ram_mb", 0))),
         compute_units=int(fields.get("compute", fields.get("compute_units", 0))),
+        extra_fields={
+            key: value for key, value in fields.items()
+            if key not in {"type", "name", "ram", "ram_mb", "compute", "compute_units"}
+        },
     )
 
 

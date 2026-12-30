@@ -34,6 +34,8 @@ DeviceStatusDict = dict  # keys: name, type, ram_mb, available_ram_mb, etc.
 
 def _matches(device: DeviceStatusDict, constraint: "DeviceConstraint") -> bool:
     """Return True if *device* satisfies every field of *constraint*."""
+    if constraint.extra_fields:
+        return False
     if constraint.name is not None and device["name"] != constraint.name:
         return False
     if constraint.type is not None and device["type"] != constraint.type:

@@ -218,6 +218,26 @@ def test_launcher_passes_worker_options_and_separator_through(daemon_env):
     assert json.loads(result.stdout) == worker_args
 
 
+@pytest.mark.parametrize("solver", ["consolidate", "spread"])
+@pytest.mark.parametrize("unknown", ["rma=512", "rma=0", "rma="])
+def test_launcher_rejects_unknown_constraints_without_claiming_capacity(daemon_env, solver, unknown):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "reserved.bin.reserve", "typo", "name=cpu,ram=256",
+         f"type=cpu,{unknown}", f"--solver={solver}", "--", sys.executable,
+         "-c", "print('worker started')"],
+        env=daemon_env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert "no device satisfies constraint" in result.stderr
+    assert "rma" in result.stderr
+    assert result.stdout == ""
+    assert client._query_status(socket_path) == before
+
+
 def test_sdk_keeps_physical_grant_order_with_reordered_cuda_visibility(daemon_env, monkeypatch):
     # torch sees physical 5 first, then 2: the SDK resolves by UUID, not by position.
     monkeypatch.setitem(sys.modules, "torch", fake_torch(CUDA5, CUDA2))
