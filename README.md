@@ -195,21 +195,29 @@ claims the chosen device's configured total for that resource, which may be
 below its physical capacity. The entire amount must be available: a device
 with 24 GB configured and 8 GB free cannot satisfy `ram=*`. Resources are
 independent, so `ram=*,compute=12` claims all configured RAM and 12 compute
-units. A configured zero budget expands to zero. Zero-resource reservations
-can still select a device whose capacity is fully claimed.
+units. A configured zero budget expands to zero.
+
+Each device must resolve to positive RAM or compute. Omitted resource fields
+default to zero, so `type=cuda` or `name=...` alone is an error; use, for example,
+`type=cuda,ram=8192` or `type=cuda,compute=1`. This rule applies to each device
+allocation, even when another allocation in the reservation claims resources.
+A wildcard that expands to zero is valid only if the same allocation claims
+another resource positively. The solver skips candidates whose resolved claims
+are all zero. A reservation with no `DEVICE` arguments remains valid and claims
+no devices.
 
 ```bash
-# Any CUDA device
-reserve infer type=cuda -- python infer.py
+# Any CUDA device with 8GB VRAM
+reserve infer type=cuda,ram=8192 -- python infer.py
 
-# Apple Silicon (Metal/MPS)
-reserve infer type=metal -- python infer.py
+# Apple Silicon (Metal/MPS), with 8GB unified memory
+reserve infer type=metal,ram=8192 -- python infer.py
 
 # Needs 30GB VRAM
 reserve train type=cuda,ram=30720 -- python train.py
 
 # Pin to a physical device
-reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
+reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py
 
 # Claim all configured RAM and compute on a physical device
 # Quote wildcard specs so the shell passes the asterisks literally.
@@ -219,7 +227,7 @@ reserve train 'name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=*,compu
 reserve distributed name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram=1024 -- python distributed.py
 
 # Prefer spreading across cards when capacity allows
-reserve pipeline type=cuda type=cuda --solver spread -- python pipeline.py
+reserve pipeline type=cuda,ram=8192 type=cuda,ram=8192 --solver spread -- python pipeline.py
 ```
 
 See the [runnable NVIDIA CUDA examples](examples/README.md#nvidia-cuda) for
@@ -239,8 +247,8 @@ configs and a PyTorch worker for one or two cards.
 `Reservation.popen()` in the SDK sets the same variables for a worker it
 starts; see [Launch a worker under a reservation](#launch-a-worker-under-a-reservation).
 
-For `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py`, the daemon
-grants that card. The worker sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set
+For `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py`, the daemon
+grants 8192 MB on that card. The worker sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set
 to `cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782` and `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782`.
 PyTorch uses logical `cuda:0` in that process.
 
@@ -258,13 +266,13 @@ from reserved.sdk.errors import ReservationError, DaemonNotRunningError, Reserva
 ### Single reservation
 
 ```python
-# Any CUDA device
-with Reservation("infer", DeviceConstraint("cuda")) as r:
+# Any CUDA device with 8GB VRAM
+with Reservation("infer", DeviceConstraint("cuda", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal (Apple Silicon)
-with Reservation("infer", DeviceConstraint("metal")) as r:
+with Reservation("infer", DeviceConstraint("metal", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
@@ -430,6 +438,11 @@ with Reservation("train", DeviceConstraint("cuda", ram_mb=16384)) as r:
 ```
 
 ### Errors
+
+Every constraint must resolve to a positive `ram_mb` or `compute_units` claim;
+omitted amounts are zero. `DeviceConstraint("cuda")` and a name-only constraint
+raise `ReservationError` on acquisition. `Reservation("marker")` with no
+constraints remains valid and claims no devices.
 
 - `ReservationError` — raised for rejected requests, invalid inherited handoffs, or PyTorch device mapping errors.
 - `DaemonNotRunningError` — raised when the daemon socket is not found.

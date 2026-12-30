@@ -47,12 +47,59 @@ DEVICES = [
 ]
 
 
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+@pytest.mark.parametrize("fields", [
+    {}, {"type": "cuda"}, {"type": "metal"}, {"type": "cpu"},
+    {"name": DEVICES[0]["name"]},
+    {"type": "cuda", "ram_mb": 0, "compute_units": 0},
+])
+def test_device_constraint_without_resources_is_rejected(solver, fields):
+    devices = deepcopy(DEVICES)
+    with pytest.raises(ValueError, match="must claim positive") as error:
+        solver.solve([("job", [DeviceConstraint(**fields)])], devices)
+    assert "job" in str(error.value)
+    assert devices == DEVICES
+
+
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+@pytest.mark.parametrize("ram_mb,compute_units", [(1, 0), (0, 1), (1, 1)])
+def test_either_resource_is_sufficient(solver, ram_mb, compute_units):
+    devices = deepcopy(DEVICES)
+    name = DEVICES[0]["name"]
+    constraint = DeviceConstraint(name=name, ram_mb=ram_mb, compute_units=compute_units)
+    req = solver.solve([("job", [constraint])], devices)
+    assert req.reservations[0].allocations == (
+        DeviceAllocation(name, ram_mb, compute_units),
+    )
+    assert devices == DEVICES
+
+
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+@pytest.mark.parametrize("separate_reservations", [False, True])
+def test_positive_claim_does_not_allow_another_empty_claim(solver, separate_reservations):
+    positive = DeviceConstraint("cuda", ram_mb=1)
+    empty = DeviceConstraint(name="cpu")
+    specs = [("job", [positive, empty])]
+    if separate_reservations:
+        specs = [("first", [positive]), ("job", [empty])]
+    devices = deepcopy(DEVICES)
+    with pytest.raises(ValueError, match="must claim positive"):
+        solver.solve(specs, devices)
+    assert devices == DEVICES
+
+
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+def test_reservation_without_devices_remains_valid(solver):
+    req = solver.solve([("marker", [])], [])
+    assert req.reservations[0].allocations == ()
+
+
 class TestConsolidateSolver:
     def _solve(self, specs):
         return ConsolidateSolver().solve(specs, DEVICES)
 
     def test_single_cuda_constraint(self):
-        req = self._solve([("train", [DeviceConstraint("cuda")])])
+        req = self._solve([("train", [DeviceConstraint("cuda", ram_mb=1)])])
         assert len(req.reservations) == 1
         assert req.reservations[0].allocations[0].name.startswith("cuda:")
 
@@ -64,7 +111,7 @@ class TestConsolidateSolver:
         assert req.reservations[0].allocations[0].name == "cuda:GPU-00000000-0000-0000-0000-000000000001"
 
     def test_type_filter_cpu(self):
-        req = self._solve([("job", [DeviceConstraint("cpu")])])
+        req = self._solve([("job", [DeviceConstraint("cpu", ram_mb=1)])])
         assert req.reservations[0].allocations[0].name == "cpu"
 
     def test_ram_filter_excludes_small(self):
@@ -85,7 +132,7 @@ class TestConsolidateSolver:
     def test_name_with_mismatched_type_raises(self):
         name = "cuda:GPU-00000000-0000-0000-0000-000000000002"
         with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint("cpu", name=name)])])
+            self._solve([("job", [DeviceConstraint("cpu", name=name, ram_mb=1)])])
 
     def test_name_with_insufficient_capacity_raises(self):
         name = "cuda:GPU-00000000-0000-0000-0000-000000000001"  # 8192 MB available
@@ -105,7 +152,7 @@ class TestConsolidateSolver:
 
     def test_no_matching_device_raises(self):
         with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint("tpu")])])
+            self._solve([("job", [DeviceConstraint("tpu", ram_mb=1)])])
 
     def test_two_allocations_consolidated(self):
         """Two constraints should both be assigned, consuming simulated capacity."""
@@ -118,8 +165,8 @@ class TestConsolidateSolver:
 
     def test_multi_reservation_separate_labels(self):
         req = self._solve([
-            ("r1", [DeviceConstraint("cuda")]),
-            ("r2", [DeviceConstraint("cuda")]),
+            ("r1", [DeviceConstraint("cuda", ram_mb=1)]),
+            ("r2", [DeviceConstraint("cuda", ram_mb=1)]),
         ])
         assert len(req.reservations) == 2
         assert req.reservations[0].label == "r1"
@@ -190,7 +237,7 @@ class TestSpreadSolver:
 
     def test_type_none_matches_any(self):
         """DeviceConstraint with type=None should match any device type."""
-        req = self._solve([("job", [DeviceConstraint(None)])])
+        req = self._solve([("job", [DeviceConstraint(None, ram_mb=1)])])
         assert req.reservations[0].allocations[0].name is not None
 
 
@@ -226,7 +273,6 @@ def test_wildcards_resolve_each_candidates_totals_before_ranking(solver):
     ({"ram_mb": 1234, "compute_units": "*"}, (1234, 100)),
     ({"ram_mb": "*"}, (24576, 0)),
     ({"compute_units": "*"}, (0, 100)),
-    ({}, (0, 0)),
 ])
 def test_named_wildcards_and_numeric_or_omitted_amounts(solver, amounts, expected):
     name = DEVICES[0]["name"]
@@ -291,6 +337,43 @@ def test_wildcard_on_a_zero_capacity_resource_resolves_to_zero(solver):
     ], DEVICES)
 
     assert req.reservations[0].allocations == (DeviceAllocation("cpu", 65536, 0),)
+
+
+@pytest.mark.parametrize("amounts", [
+    {"ram_mb": "*"}, {"compute_units": "*"},
+    {"ram_mb": "*", "compute_units": "*"},
+])
+def test_wildcards_cannot_claim_a_device_with_no_resolved_resources(solver, amounts):
+    device = dict(DEVICES[0], ram_mb=0, available_ram_mb=0,
+                  compute_units=0, available_compute_units=0)
+    original = dict(device)
+    constraint = DeviceConstraint(name=device["name"], **amounts)
+    with pytest.raises(ValueError, match="no device satisfies"):
+        solver.solve([("empty", [constraint])], [device])
+    assert device == original
+
+
+@pytest.mark.parametrize("empty_ram_mb", [0, 65536])
+def test_zero_compute_wildcard_candidate_does_not_hide_a_positive_candidate(solver, empty_ram_mb):
+    empty = dict(DEVICES[0], ram_mb=empty_ram_mb, available_ram_mb=empty_ram_mb,
+                 compute_units=0, available_compute_units=0)
+    positive = dict(DEVICES[2])
+    devices = [empty, positive]
+    original = deepcopy(devices)
+    constraint = DeviceConstraint("cuda", compute_units="*")
+    req = solver.solve([("job", [constraint])], devices)
+    assert req.reservations[0].allocations == (DeviceAllocation(positive["name"], 0, 100),)
+    assert devices == original
+    assert constraint == DeviceConstraint("cuda", compute_units="*")
+
+
+@pytest.mark.parametrize("zero_resource", ["ram_mb", "compute_units"])
+def test_zero_wildcard_with_another_positive_resource_is_valid(solver, zero_resource):
+    other_resource = "compute_units" if zero_resource == "ram_mb" else "ram_mb"
+    device = dict(DEVICES[0], **{zero_resource: 0, f"available_{zero_resource}": 0})
+    constraint = DeviceConstraint(name=device["name"], **{zero_resource: "*", other_resource: 1})
+    req = solver.solve([("job", [constraint])], [device])
+    assert req.reservations[0].allocations == (DeviceAllocation(device["name"], **{other_resource: 1}),)
 
 
 def test_wildcards_preserve_name_and_type_filters(solver):

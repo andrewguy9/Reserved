@@ -69,6 +69,8 @@ class DeviceConstraint:
     non-negative integer or ``"*"`` for the device's full configured capacity
     of that resource. Omitted amounts remain zero. The solver turns each
     constraint into a DeviceAllocation with explicit integer amounts.
+    At least one resolved amount must be positive; zero-resource constraints
+    raise ReservationError on acquisition.
     """
     type: str | None = None
     name: str | None = None
@@ -285,8 +287,8 @@ class Reservation:
 
     Can also be acquired manually:
 
-        r = Reservation("train", DeviceConstraint("cuda"))
-        r = r.acquire_single()   # returns self after acquiring
+        r = Reservation("train", DeviceConstraint("cuda", ram_mb=16384))
+        (r,) = Request(r).acquire()
         ...
         r.release()
     """

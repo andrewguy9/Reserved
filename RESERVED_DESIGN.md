@@ -142,6 +142,12 @@ This record, `DeviceAllocation`, is the only device record in the system. The cl
 
 No wildcards. No type matching. The daemon does not search or infer — it checks whether the named device has sufficient available capacity and subtracts if so. This keeps the daemon simple, correct, and easy to test.
 
+Every device allocation must claim positive `ram_mb` or `compute_units`, with
+both amounts nonnegative integers. Naming a device with no resource claim does
+not reserve any capacity and is an error. The daemon rejects the entire request
+without changing accounting or creating leases. A reservation with zero
+allocations remains valid because it claims no devices.
+
 ### Constraint Language (SDK and CLI)
 
 Users and applications typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM. The constraint language expresses this:
@@ -153,6 +159,11 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192   # 
 ```
 
 A constraint has exactly four fields: `type`, `name`, `ram_mb`, and `compute_units`. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+
+Omitted resource amounts default to zero. A type-only or name-only constraint
+therefore fails; specify, for example, `type=cuda,ram=8192` or
+`type=cuda,compute=1`. Each constraint must make its own positive resource claim,
+even if another constraint in the same reservation already claims resources.
 
 ### Constraint Solvers
 
@@ -217,8 +228,11 @@ that resource and checks that the entire amount is available. This lets callers
 claim a full budget without knowing the device's size, including when pinning
 by name. A 24 GB device with only 8 GB available cannot satisfy `ram_mb=*`.
 RAM and compute expand independently and can be mixed with numeric amounts.
-Omitted amounts remain zero; a configured zero budget expands to zero. Full
-capacity claims still allow zero-resource reservations to name the same device.
+Omitted amounts remain zero; a configured zero budget expands to zero. Each
+candidate's resolved allocation must claim a positive amount of at least one
+resource. An all-zero expansion makes that candidate ineligible; the solver
+can still choose another candidate with a positive budget. A zero expansion
+of one resource is valid when another resource in the allocation is positive.
 The solver accounts for expanded claims across the whole request and submits
 only integer allocations. The daemon retains its atomic capacity check.
 
@@ -233,10 +247,10 @@ remain aliases for `ram_mb` and `compute_units`.
 
 ```
 # Single reservation, one allocation: any CUDA device
-reservation(constraint(type=cuda))
+reservation(constraint(type=cuda, ram_mb=8192))
 
 # Single reservation, two allocations: distributed job, released together
-reservation(constraint(type=cuda), constraint(type=cuda))
+reservation(constraint(type=cuda, ram_mb=8192), constraint(type=cuda, ram_mb=8192))
 
 # Multiple reservations: stable diffusion, freed independently
 request(
@@ -439,7 +453,7 @@ No resources are changed. No fds are sent.
 
 All allocations across all reservations are checked atomically. The daemon does no constraint solving — every allocation names a specific device.
 
-1. For each allocation, check that the named device exists and has sufficient available `ram_mb` and `compute_units`.
+1. For each allocation, check that the named device exists, the resource amounts are nonnegative integers with at least one positive, and the device has sufficient available `ram_mb` and `compute_units`.
 2. If any allocation cannot be satisfied: respond `ok: false`, no resources are changed.
 3. If all allocations are satisfied: subtract capacity from each named device, record all reservations, respond with the same allocations.
 4. Hold each reservation's resources until its lease socketpair fd is closed.
@@ -531,7 +545,7 @@ with Reservation("worker", DeviceConstraint("cuda", ram_mb=16384)) as r:
 To start a worker that holds a copy of the reservation from Python:
 
 ```python
-with Reservation("worker", DeviceConstraint("cuda")) as r:
+with Reservation("worker", DeviceConstraint("cuda", ram_mb=8192)) as r:
     worker = r.popen(["/path/to/worker-env/bin/python", "-m", "worker"])
     worker.wait()
     # the parent still holds its copy; the lease ends when the block exits
@@ -564,8 +578,8 @@ Arguments:
                     Shown in reserve-status output and daemon logs.
   DEVICE            Constraint for one allocation. Comma-separated fields:
                     type=TYPE, name=NAME, ram=MB, compute=N.
-                    All fields optional. Repeat for multiple allocations. Omit entirely for
-                    no device constraint.
+                    At least one resource amount must be positive. Repeat for multiple
+                    allocations. Omit DEVICE entirely to claim no devices.
 
 Options:
   --solver NAME     Constraint solver to use: consolidate (default) or spread.
@@ -578,20 +592,20 @@ All allocations belong to the single reservation and are granted atomically — 
 # No device constraint
 reserve train -- python infer.py
 
-# Any CUDA device
-reserve infer type=cuda -- python infer.py
+# Any CUDA device with 8GB VRAM
+reserve infer type=cuda,ram=8192 -- python infer.py
 
 # Metal device (Apple Silicon)
-reserve infer type=metal -- python infer.py
+reserve infer type=metal,ram=8192 -- python infer.py
 
 # Needs 30GB VRAM (rules out 3090s)
 reserve train type=cuda,ram=30720 -- python train.py
 
 # Pin to a specific device by name
-reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
+reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py
 
 # Two CUDA allocations (distributed job)
-reserve distributed type=cuda type=cuda -- python distributed.py
+reserve distributed type=cuda,ram=8192 type=cuda,ram=8192 -- python distributed.py
 
 # One CUDA allocation with 40 compute units + one CPU allocation
 reserve pipeline type=cuda,compute=40 type=cpu,ram=32768 -- python pipeline.py
@@ -603,6 +617,9 @@ reserve pipeline type=cuda,compute=40 type=cpu,ram=32768 -- python pipeline.py
 2. If the daemon is not running: prints an error to stderr and exits 2.
 3. If the daemon rejects (insufficient resources): prints an error to stderr and exits 1.
 4. If granted: sets environment variables, then replaces itself with CMD via `exec`.
+
+An invalid resource claim is reported on stderr with exit status 1 before a
+reserve request is sent. The worker is not launched.
 
 CMD runs directly — no wrapper process sitting around it.
 
@@ -642,13 +659,13 @@ from reserved.sdk import Request, Reservation, DeviceConstraint, ReservationErro
 **Single reservation — use `Reservation` directly as a context manager:**
 
 ```python
-# Any CUDA device
-with Reservation("infer", DeviceConstraint("cuda")) as r:
+# Any CUDA device with 8GB VRAM
+with Reservation("infer", DeviceConstraint("cuda", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal device (Apple Silicon)
-with Reservation("infer", DeviceConstraint("metal")) as r:
+with Reservation("infer", DeviceConstraint("metal", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
@@ -658,7 +675,7 @@ with Reservation("infer", DeviceConstraint("cuda", ram_mb=30720)) as r:
     ...
 
 # Two CUDA devices in one reservation — released together
-with Reservation("distributed", DeviceConstraint("cuda"), DeviceConstraint("cuda")) as r:
+with Reservation("distributed", DeviceConstraint("cuda", ram_mb=8192), DeviceConstraint("cuda", ram_mb=8192)) as r:
     devices = r.torch_devices()   # one process-local torch.device per allocation, in constraint order
     run_distributed(devices)
 ```
@@ -728,7 +745,11 @@ Label is required and positional. Every other positional argument is a `DeviceCo
 
 **`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)`**
 
-Every field is optional. `type` may be omitted (`None`) to match any device type; `name` pins one physical device; `ram_mb` and `compute_units` must fit in the device's available capacity.
+`type` may be omitted (`None`) to match any device type; `name` pins one physical
+device. Resource amounts default to zero. After wildcard expansion, at least one
+amount must be positive and all amounts must fit in the device's available capacity.
+Acquisition raises `ReservationError` for a constraint with no resource claim.
+Use a reservation with no constraints to claim no devices.
 
 Each resource amount accepts a non-negative integer or the string `"*"` for
 the chosen device's full configured capacity. Invalid amounts raise `ValueError`

@@ -27,6 +27,11 @@ allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192  com
 
 No wildcards. No type matching. The daemon checks whether the named device has sufficient capacity and subtracts if so.
 
+Every allocation must claim positive `ram_mb` or `compute_units`; both amounts
+must be nonnegative integers. A device name with both amounts zero is rejected
+atomically with no accounting change or lease creation. A reservation may still
+have no allocations, in which case it claims no devices.
+
 ### Constraint language (SDK and CLI)
 
 Users typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM:
@@ -38,14 +43,22 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
 
 Every field narrows the choice: `type` matches the device config, `name` pins one physical device, and `ram_mb` and `compute_units` must fit its available capacity. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
 
+Omitted resource fields are zero, so a type-only or name-only constraint is
+invalid. Both built-in solvers and `core.grant()` use the same resource-claim
+validator in `core.py`. Solvers raise `ValueError`, exposed as `ReservationError`
+by SDK acquisition and as an error with exit status 1 by the CLI. Direct explicit
+requests are also checked by the daemon through `core.grant()`.
+
 Resource amounts accept non-negative integers or `"*"`. A wildcard expands
 to each candidate device's configured total for that resource before checking
 eligibility. The selected device's resolved integer amounts are emitted in
 the allocation and subtracted from simulated availability, including across
 reservations in the same request. Later claims must still fit. RAM and compute
 resolve independently; omitted amounts remain zero, and a zero configured
-budget expands to zero. Ranking stays the same after filtering. The CLI accepts
-the same wildcard through both resource aliases; Python callers pass `"*"` to
+budget expands to zero. Candidates whose resolved claims are all zero are
+ineligible; other candidates may still satisfy the constraint. Ranking stays
+the same after filtering. The CLI accepts the same wildcard through both
+resource aliases; Python callers pass `"*"` to
 `DeviceConstraint`. The daemon receives only explicit integers and re-checks
 current capacity when granting, so a stale status snapshot can still be rejected.
 
@@ -215,8 +228,8 @@ solver, ledger, protocol, and SDK grant metadata. A CUDA name is
 `cuda:GPU-<uuid>`. The UUID is the one `nvidia-smi -L` prints, so it names one
 specific board regardless of the driver's enumeration order, and
 `CUDA_VISIBLE_DEVICES` accepts it directly. For example,
-`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py`
-claims that card. The CLI exports the name in `RESERVED_DEVICE` and
+`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py`
+claims 8192 MB on that card. The CLI exports the name in `RESERVED_DEVICE` and
 `RESERVED_DEVICES`, passes the granted allocations in
 `RESERVED_GRANTED_ALLOCATIONS` for SDK adoption, and sets
 `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782` so the worker sees only
