@@ -14,7 +14,6 @@ from reserved.core import (
     Ledger,
     ReservationRequest,
     ReserveRequest,
-    cuda_uuid,
     grant,
     load_ledger,
     release,
@@ -66,36 +65,19 @@ class TestLoadLedger:
     def test_initial_availability_equals_total(self):
         ledger = make_ledger()
         for da in ledger.availability:
-            assert da.available_ram_mb == da.device.ram_mb
-            assert da.available_compute_units == da.device.compute_units
+            assert da.available["ram_mb"] == da.device.capacity["ram_mb"]
+            assert da.available["compute_units"] == da.device.capacity.get("compute_units", 0)
 
     def test_no_reservations_initially(self):
         ledger = make_ledger()
         assert ledger.reservations == ()
 
-    def test_invalid_cuda_name_no_colon(self):
-        cfg = {"devices": [{"name": "cuda0", "type": "cuda", "ram_mb": 8192}]}
-        with pytest.raises(ValueError, match="cuda:GPU-<uuid>"):
-            load_ledger(cfg)
-
-    def test_invalid_cuda_name_index_form_is_rejected(self):
-        cfg = {"devices": [{"name": "cuda:0", "type": "cuda", "ram_mb": 8192}]}
-        with pytest.raises(ValueError, match="nvidia-smi -L"):
-            load_ledger(cfg)
-
-    def test_invalid_cuda_name_not_a_lowercase_gpu_uuid(self):
-        for name in (
-            "cuda:gpu",
-            "cuda:GPU-",
-            "cuda:GPU-0A1B2C3D-4E5F-6789-ABCD-EF0123456789",   # uppercase hex
-            "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef012345678",    # one digit short
-            "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789:0",  # trailing field
-            "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789\n",
-            "cuda:MIG-0a1b2c3d-4e5f-6789-abcd-ef0123456789",   # MIG is not supported
-        ):
-            cfg = {"devices": [{"name": name, "type": "cuda", "ram_mb": 8192}]}
-            with pytest.raises(ValueError, match="invalid CUDA device name"):
-                load_ledger(cfg)
+    @pytest.mark.parametrize("name", [
+        "cuda0", "cuda:0", "cuda:gpu", "cuda:GPU-", "arbitrary device name",
+    ])
+    def test_device_identity_is_opaque_even_with_cuda_metadata(self, name):
+        ledger = load_ledger({"devices": [{"name": name, "type": "cuda", "slots": 2}]})
+        assert ledger.availability[0].device.name == name
 
     def test_non_cuda_names_not_validated(self):
         cfg = {"devices": [
@@ -108,7 +90,7 @@ class TestLoadLedger:
     def test_device_with_no_compute_units(self):
         cfg = {"devices": [{"name": "cpu", "type": "cpu", "ram_mb": 32768}]}
         ledger = load_ledger(cfg)
-        assert ledger.availability[0].device.compute_units == 0
+        assert ledger.availability[0].device.capacity.get("compute_units", 0) == 0
 
     def test_empty_config(self):
         ledger = load_ledger({})
@@ -138,7 +120,7 @@ class TestMetalGrant:
         metal_avail = next(
             da for da in new_ledger.availability if da.device.name == "metal:0"
         )
-        assert metal_avail.available_ram_mb == 36864 - 8192
+        assert metal_avail.available["ram_mb"] == 36864 - 8192
 
     def test_metal_and_cpu_same_request(self):
         ledger = load_ledger(METAL_CONFIG)
@@ -161,7 +143,7 @@ class TestMetalGrant:
         metal_avail = next(
             da for da in released_ledger.availability if da.device.name == "metal:0"
         )
-        assert metal_avail.available_ram_mb == 36864
+        assert metal_avail.available["ram_mb"] == 36864
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +172,7 @@ class TestGrantSuccess:
 
         # Find cuda:GPU-00000000-0000-0000-0000-000000000000 in new ledger.
         avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576 - 8192
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576 - 8192
 
     def test_compute_subtracted_from_new_ledger(self):
         ledger = make_ledger()
@@ -198,14 +180,14 @@ class TestGrantSuccess:
         new_ledger, _ = grant(ledger, req)
 
         avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_compute_units == 100 - 40
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["compute_units"] == 100 - 40
 
     def test_original_ledger_unchanged(self):
         ledger = make_ledger()
         req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=8192)
-        original_ram = ledger.availability[0].available_ram_mb
+        original_ram = ledger.availability[0].available["ram_mb"]
         _, _ = grant(ledger, req)
-        assert ledger.availability[0].available_ram_mb == original_ram
+        assert ledger.availability[0].available["ram_mb"] == original_ram
 
     def test_grant_echoes_requested_allocations(self):
         ledger = make_ledger()
@@ -233,7 +215,7 @@ class TestGrantSuccess:
         new_ledger, result = grant(ledger, req)
         assert result.ok
         avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576  # unchanged
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576  # unchanged
 
     def test_multiple_grants_accumulate(self):
         ledger = make_ledger()
@@ -242,7 +224,7 @@ class TestGrantSuccess:
         ledger, _ = grant(ledger, req1)
         ledger, _ = grant(ledger, req2)
         avail_map = {da.device.name: da for da in ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576 - 8192 - 4096
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576 - 8192 - 4096
 
     def test_reservation_added_to_ledger(self):
         ledger = make_ledger()
@@ -347,7 +329,7 @@ class TestGrantAtomic:
         req = self._multi_request()
         new_ledger, _ = grant(ledger, req)
         avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available_ram_mb == 49152 - 8192 - 2048
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available["ram_mb"] == 49152 - 8192 - 2048
 
     def test_multi_reservation_two_reservations_added(self):
         ledger = make_ledger()
@@ -389,8 +371,8 @@ class TestGrantAtomic:
         new_ledger, result = grant(ledger, req)
         assert result.ok
         avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576 - 8192
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000001"].available_ram_mb == 24576 - 4096
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576 - 8192
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000001"].available["ram_mb"] == 24576 - 4096
 
     def test_multi_allocation_single_reservation(self):
         """Single reservation with multiple allocations on different devices."""
@@ -423,7 +405,7 @@ class TestRelease:
 
         ledger = release(ledger, reservation_id)
         avail_map = {da.device.name: da for da in ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576
 
     def test_release_restores_compute(self):
         ledger = make_ledger()
@@ -433,7 +415,7 @@ class TestRelease:
 
         ledger = release(ledger, rid)
         avail_map = {da.device.name: da for da in ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_compute_units == 100
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["compute_units"] == 100
 
     def test_release_removes_reservation(self):
         ledger = make_ledger()
@@ -462,8 +444,8 @@ class TestRelease:
         assert len(ledger.reservations) == 1
         avail_map = {da.device.name: da for da in ledger.availability}
         # cuda:GPU-00000000-0000-0000-0000-000000000000 restored, cuda:GPU-00000000-0000-0000-0000-000000000001 still claimed.
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000001"].available_ram_mb == 24576 - 2048
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576
+        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000001"].available["ram_mb"] == 24576 - 2048
 
     def test_release_idempotent_after_release(self):
         ledger = make_ledger()
@@ -490,21 +472,21 @@ class TestStatus:
     def test_status_device_fields(self):
         ledger = make_ledger()
         result = status(ledger)
-        dev_map = {d.name: d for d in result.devices}
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].type == "cuda"
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].ram_mb == 24576
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].compute_units == 100
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_compute_units == 100
+        dev_map = {d.device.name: d for d in result.devices}
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].device.metadata["type"] == "cuda"
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].device.capacity["ram_mb"] == 24576
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].device.capacity["compute_units"] == 100
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["compute_units"] == 100
 
     def test_status_reflects_grants(self):
         ledger = make_ledger()
         req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=8192, compute_units=50)
         ledger, _ = grant(ledger, req)
         result = status(ledger)
-        dev_map = {d.name: d for d in result.devices}
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576 - 8192
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_compute_units == 100 - 50
+        dev_map = {d.device.name: d for d in result.devices}
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576 - 8192
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["compute_units"] == 100 - 50
 
     def test_status_lists_reservations(self):
         ledger = make_ledger()
@@ -518,7 +500,7 @@ class TestStatus:
         assert r.label == "train"
         assert len(r.allocations) == 1
         assert r.allocations[0].name == "cuda:GPU-00000000-0000-0000-0000-000000000000"
-        assert r.allocations[0].ram_mb == 8192
+        assert r.allocations[0].resources["ram_mb"] == 8192
 
     def test_status_no_reservations_initially(self):
         ledger = make_ledger()
@@ -552,9 +534,9 @@ class TestRoundTrip:
 
         # Status shows claimed resources.
         s = status(ledger)
-        dev_map = {d.name: d for d in s.devices}
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available_ram_mb == 49152 - 16384
-        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available_compute_units == 100 - 75
+        dev_map = {d.device.name: d for d in s.devices}
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available["ram_mb"] == 49152 - 16384
+        assert dev_map["cuda:GPU-00000000-0000-0000-0000-000000000002"].available["compute_units"] == 100 - 75
         assert len(s.reservations) == 1
 
         # Release.
@@ -562,19 +544,7 @@ class TestRoundTrip:
 
         # Status shows all resources restored.
         s2 = status(ledger)
-        dev_map2 = {d.name: d for d in s2.devices}
-        assert dev_map2["cuda:GPU-00000000-0000-0000-0000-000000000002"].available_ram_mb == 49152
-        assert dev_map2["cuda:GPU-00000000-0000-0000-0000-000000000002"].available_compute_units == 100
+        dev_map2 = {d.device.name: d for d in s2.devices}
+        assert dev_map2["cuda:GPU-00000000-0000-0000-0000-000000000002"].available["ram_mb"] == 49152
+        assert dev_map2["cuda:GPU-00000000-0000-0000-0000-000000000002"].available["compute_units"] == 100
         assert len(s2.reservations) == 0
-
-
-class TestCudaUuid:
-    def test_returns_the_gpu_uuid_token(self):
-        assert cuda_uuid("cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789") == (
-            "GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789"
-        )
-
-    def test_rejects_non_cuda_names(self):
-        for name in ("cpu", "metal:0", "GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789"):
-            with pytest.raises(ValueError, match="invalid CUDA device name"):
-                cuda_uuid(name)

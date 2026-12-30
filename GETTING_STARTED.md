@@ -94,7 +94,7 @@ reservation disappears.
 Run this against the same demo daemon:
 
 ```bash
-reserve cli-example type=cpu,ram=256 -- sleep 5
+reserve cli-example type=cpu,ram_mb=256 -- sleep 5
 reserve-status --json
 ```
 
@@ -112,7 +112,7 @@ Launch the [example worker](examples/inherited_lease_job.py) against the same
 daemon:
 
 ```bash
-reserve inherited-example type=cpu,ram=256 -- python examples/inherited_lease_job.py
+reserve inherited-example type=cpu,ram_mb=256 -- python examples/inherited_lease_job.py
 ```
 
 The worker adopts the lease at startup and prints its reservation ID at each
@@ -181,7 +181,7 @@ For a command in another virtual environment, use that environment's Python
 executable after `--`. For example, if your application provides `model_worker`:
 
 ```bash
-reserve model-worker type=cuda,ram=8192 -- /absolute/path/to/model-env/bin/python -m model_worker
+reserve model-worker type=cuda,ram_mb=8192 -- /absolute/path/to/model-env/bin/python -m model_worker
 ```
 
 `model_worker` belongs to the application; Reserved does not provide it. The
@@ -194,7 +194,7 @@ An orchestrating Python process can perform the same handoff without the CLI:
 ```python
 from reserved import sdk
 
-with sdk.Reservation("model-worker", sdk.DeviceConstraint("cuda", ram_mb=8192)) as r:
+with sdk.Reservation("model-worker", sdk.DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     worker = r.popen(["/absolute/path/to/model-env/bin/python", "-m", "model_worker"])
     worker.wait()
 ```
@@ -271,7 +271,7 @@ Name the worker's environment and the module to run:
 ```python
 from reserved import sdk
 
-with sdk.Reservation("model-worker", sdk.DeviceConstraint("cuda", ram_mb=8192)) as r:
+with sdk.Reservation("model-worker", sdk.DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     worker = r.popen_python("/absolute/path/to/model-env", "model_worker")
     worker.wait()
 ```
@@ -329,7 +329,7 @@ interpreter is named after `--`. The command passes its own environment through
 unchanged, so clear `PYTHONPATH` first:
 
 ```bash
-env -u PYTHONPATH reserve model-worker type=cuda,ram=8192 -- /absolute/path/to/model-env/bin/python -P -m model_worker
+env -u PYTHONPATH reserve model-worker type=cuda,ram_mb=8192 -- /absolute/path/to/model-env/bin/python -P -m model_worker
 ```
 
 ### 3. Adopt the lease in the worker as usual

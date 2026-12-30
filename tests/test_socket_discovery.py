@@ -96,23 +96,23 @@ def test_explicit_missing_socket_never_falls_back(discovery, monkeypatch, capsys
 @pytest.mark.parametrize("atomic", [False, True])
 def test_sdk_acquires_and_releases_through_default_fallback(discovery, atomic):
     _, system = discovery
-    reservation = sdk.Reservation("fallback", sdk.DeviceConstraint("cpu", ram_mb=256))
+    reservation = sdk.Reservation("fallback", sdk.DeviceConstraint(type="cpu", ram_mb=256))
     try:
         if atomic:
             assert sdk.Request(reservation).acquire() == (reservation,)
         else:
             reservation.__enter__()
         reservation.check()
-        assert reservation.devices[0] == sdk.DeviceAllocation("cpu", ram_mb=256, compute_units=0)
+        assert reservation.devices[0] == sdk.DeviceAllocation("cpu", ram_mb=256)
         status = client._query_status(system)
-        assert status["devices"][0]["available_ram_mb"] == 768
+        assert status["devices"][0]["available"]["ram_mb"] == 768
     finally:
         reservation.release()
     deadline = time.monotonic() + 5
     while client._query_status(system)["reservations"]:
         assert time.monotonic() < deadline, "reservation was not reclaimed"
         time.sleep(0.01)
-    assert client._query_status(system)["devices"][0]["available_ram_mb"] == 1024
+    assert client._query_status(system)["devices"][0]["available"]["ram_mb"] == 1024
 
 
 def test_reserve_cli_uses_default_fallback(discovery):
@@ -125,7 +125,7 @@ def test_reserve_cli_uses_default_fallback(discovery):
         "from reserved.bin.reserve import main; main()"
     )
     result = subprocess.run(
-        [sys.executable, "-c", launcher, system, "cli-fallback", "type=cpu,ram=256",
+        [sys.executable, "-c", launcher, system, "cli-fallback", "type=cpu,ram_mb=256",
          "--", sys.executable, "-c", "print('worker ran')"],
         capture_output=True, text=True, timeout=10,
     )

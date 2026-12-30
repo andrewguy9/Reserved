@@ -102,7 +102,7 @@ In the new shell:
 export PATH="/opt/reserved/venv/bin:$PATH"
 export RESERVED_SOCKET=/var/run/reserved.sock
 reserve-status --json
-reserve install-check type=cpu,ram=1 -- true
+reserve install-check type=cpu,ram_mb=1 -- true
 sudo systemctl status reserved.socket reserved.service --no-pager
 sudo journalctl -u reserved.service -n 50 --no-pager
 ```
@@ -169,7 +169,7 @@ for a job outside your login session, pass the actual socket path explicitly.
 export PATH="$HOME/.local/share/reserved/venv/bin:$PATH"
 unset RESERVED_SOCKET
 reserve-status --json
-reserve install-check type=cpu,ram=1 -- true
+reserve install-check type=cpu,ram_mb=1 -- true
 systemctl --user status reserved.socket reserved.service --no-pager
 journalctl --user -u reserved.service -n 50 --no-pager
 ```
@@ -235,7 +235,7 @@ or upgrade instructions below instead of bootstrapping it twice.
 export PATH="$HOME/.local/share/reserved/venv/bin:$PATH"
 unset RESERVED_SOCKET XDG_RUNTIME_DIR
 reserve-status --json
-reserve install-check type=cpu,ram=1 -- true
+reserve install-check type=cpu,ram_mb=1 -- true
 launchctl print "gui/$(id -u)/com.reserved.daemon"
 tail -n 50 "$HOME/Library/Logs/reserved.log"
 ```

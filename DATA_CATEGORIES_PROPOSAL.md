@@ -1,5 +1,10 @@
 # Resources and Metadata: Data Categories for Devices
 
+The nested config/schema and API choices below are historical alternatives,
+not the current flat-config implementation. The experiment now requires only
+`name`, uses generic keyword constraints, and keeps hardware validation in SDK
+adapters. See [the current experiment](OPEN_VOCABULARY_EXPERIMENT.md).
+
 ## Executive summary
 
 Reserved coordinates hardware on one machine through leases. A process claims
@@ -214,15 +219,18 @@ the one break worth taking once.
   each requested resource present in `available` with at least the amount.
 - `_place`: the allocation's resources are the constraint's resources,
   subtracted from a working copy of `available`.
-- Ranking without naming a resource: mean available fraction over the
-  device's resources with nonzero capacity. Consolidate takes the lowest,
-  Spread the highest. Existing solver tests, which rank by RAM, must pass
-  with their expectations unchanged.
+- Placement objectives count device identities across existing and incoming
+  reservations. `solve(specs, snapshot)` receives full status, seeds device
+  user counts from active reservation allocation sets, and uses the already-net
+  available counters. Consolidate minimizes occupied devices after placement.
+  Spread minimizes incoming reservation footprints, then sharing with existing
+  and incoming reservations. Resource values establish fit only. Evaluate
+  complete feasible assignments; use declaration order to break ties.
 
 ### `reserved/sdk/client.py`
 
 - `DeviceConstraint(kind=None, *, name=None, **resources: int)`. The first
-  positional argument keeps its meaning, so `DeviceConstraint("cuda",
+  positional argument keeps its meaning, so `DeviceConstraint(type="cuda",
   ram_mb=8192)` is unchanged. The parameter is renamed from `type` to `kind`,
   and resources are validated at construction.
 - `Reservation.devices` becomes `list[GrantedAllocation]`.
@@ -238,10 +246,10 @@ the one break worth taking once.
 ### `reserved/bin/reserve.py`
 
 - `type=` and `name=` remain the constraint keys, so documented command lines
-  keep working; the docs call `type` the device kind. `ram` and `compute`
-  stay as aliases through a two-entry table. Every other key is a resource
-  claim, validated through `Resources.from_mapping`, so `ram=-1` or
-  `ram=abc` is a usage error naming the key.
+  keep working when they use the exact resource keys from config; the docs
+  call `type` the device kind. Resource keys pass through verbatim, with no
+  aliases. Claims are validated through `Resources.from_mapping`, so an
+  invalid counter is a usage error naming its key.
 
 ### `reserved/bin/reserve_status.py` and the dashboard in `reserved/daemon.py`
 
@@ -291,11 +299,12 @@ New or changed assertions:
 - Daemon state: a negative claim and an unknown resource each yield a failure
   response and leave the ledger and leases unchanged.
 - Solvers: kind matching via metadata; a resource the device lacks does not
-  match; existing ranking expectations hold; a device set with only
-  `widgets` solves.
-- CLI: aliases work; `foo=3` becomes a claim; `ram=-1` and `ram=abc` are
-  usage errors; the exec environment builds the CUDA mask from metadata.
-- SDK: `DeviceConstraint("cuda", ram_mb=-1)` raises; `torch_device` on a
+  match; device-count objectives hold across resource renaming and unit
+  scaling; a device set with only `widgets` solves.
+- CLI: resource names pass through verbatim; `foo=3` becomes a claim;
+  malformed resource values are usage errors; the exec environment builds
+  the CUDA mask from metadata.
+- SDK: `DeviceConstraint(type="cuda", ram_mb=-1)` raises; `torch_device` on a
   cuda grant under a reordered mask (existing parametrization); a grant of
   unknown kind raises; `child_env` to `adopt_inherited_lease` round trip
   preserves resources and metadata.
@@ -309,8 +318,8 @@ New or changed assertions:
 
 1. `make check` after the last code change; record the pytest summary line.
 2. Manual on a CPU-only machine: daemon with the converted `examples/cpu.json`
-   on a demo socket; `reserve-status`; `reserve demo ram=256 -- sleep 30`;
-   `reserve demo ram=-1 -- true` (usage error); a raw socket request claiming
+   on a demo socket; `reserve-status`; `reserve demo ram_mb=256 -- sleep 30`;
+   `reserve demo ram_mb=-1 -- true` (usage error); a raw socket request claiming
    `widgets` (rejected, status unchanged); the HTTP dashboard.
 3. Real-card CUDA mapping on the 4x A6000 machine: each granted UUID resolves
    to the torch device with that UUID under the launcher's mask and in an
@@ -349,9 +358,10 @@ apart; "a card with over 24 GB" is `where c.ram_mb >= 24576`, and "claim 10
 GB of it" is `consume c.ram_mb = 10240`. The solver copies the snapshot's
 remaining capacity, assigns devices to variables by backtracking, subtracts
 every claim from every reservation as it goes, and rejects any assignment that
-takes any resource on any device below zero. Consolidate and Spread become
-candidate orderings. The output is today's explicit request. The CLI and SDK
-share one string grammar; today's `DeviceConstraint("cuda", ram_mb=8192)`
+takes any resource on any device below zero. Consolidate and Spread retain
+their device-count objectives over complete assignments; candidate ordering
+can guide search without changing those meanings. The output is today's explicit request. The CLI and SDK
+share one string grammar; today's `DeviceConstraint(type="cuda", ram_mb=8192)`
 desugars into it.
 
 The sample that drove the design:

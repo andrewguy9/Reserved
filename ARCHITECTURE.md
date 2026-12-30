@@ -36,14 +36,14 @@ constraint: type=cuda  ram_mb=8192
 constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
 ```
 
-Every field narrows the choice: `type` matches the device config, `name` pins one physical device, and `ram_mb` and `compute_units` must fit its available capacity. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
+Every field narrows the choice: `name` pins one device, string attributes (including `type`) match metadata, and integer attributes claim available resource capacity. The flat config is normalized into immutable metadata and capacity maps. Booleans, fractions, null, nested values, negative counters, and duplicate names are rejected. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
 
 ### Constraint solvers
 
 | Solver | Behaviour | Default |
 | --- | --- | --- |
-| `ConsolidateSolver` | Packs allocations onto as few devices as possible | Yes |
-| `SpreadSolver` | Distributes allocations across as many devices as possible | No |
+| `ConsolidateSolver` | Minimizes devices used by existing plus incoming reservations | Yes |
+| `SpreadSolver` | Keeps incoming reservations compact, then minimizes machine-wide sharing | No |
 
 An orchestrator that runs its own placement expresses the result as `name` constraints, or speaks the explicit protocol to the daemon directly.
 
@@ -63,7 +63,7 @@ The daemon is unaware of solvers. New solvers can be added without any daemon ch
 Request
 └── Reservation  (one per independent lifetime)
     └── Allocation  (one per physical device)
-        └── Resource  (ram_mb, compute_units claimed)
+        └── Resource  (any configured integer counter claimed)
 ```
 
 - **Request** — atomic unit. All reservations granted together or all rejected. One wire message.
@@ -116,7 +116,9 @@ Line-delimited JSON over a Unix domain socket. Each message is one JSON object t
 ```
 
 Each granted allocation is the requested record echoed back: the same
-`name`, `ram_mb`, and `compute_units`. The name is the physical identity of
+`name` and explicitly requested resource keys. Missing claims are zero; no
+legacy zero fields are synthesized. `DeviceAllocation(name, **resources)`
+exposes the claims through an immutable `.resources` map. The name is the physical identity of
 the device. For CUDA it is `cuda:GPU-<uuid>`, the UUID printed by
 `nvidia-smi -L`, which `CUDA_VISIBLE_DEVICES` accepts directly and torch
 reports for each visible device. Nothing else identifies a device.
@@ -133,7 +135,48 @@ reports for each visible device. Nothing else identifies a device.
 { "op": "status" }
 ```
 
-Response contains device availability and active reservations.
+Response contains device availability and active reservations. Each device is
+`{"name": ..., "metadata": {...}, "capacity": {...}, "available": {...}}`.
+Config and request/grant allocations stay flat; status uses maps to avoid
+collisions with arbitrary attribute names. This status shape replaces the
+fixed `available_ram_mb` and `available_compute_units` fields in this branch.
+
+The SDK accepts `DeviceConstraint(*, name=None, **attributes)`.
+Strings are equality filters; integers are resource claims. Only `name` is
+reserved for pinning identity; the SDK and CLI give `type` no special treatment.
+The former positional `DeviceConstraint("cuda")` shorthand is removed; use
+`DeviceConstraint(type="cuda")`. Only explicit
+names and claims cross the wire. Neither solver names or ranks a resource.
+Consolidate minimizes the union of device identities across existing and
+incoming reservations. Spread first minimizes the sum of per-reservation
+device-set sizes, then the number of pairs sharing each device (summed across
+devices), including active reservations. Multiple allocations on a device
+count once per reservation. Sharing and splitting are preferences,
+not rejection conditions, and marker reservations have no device footprint.
+
+Both policies evaluate complete assignments using branch-and-bound, with
+memoized states containing the constraint position, remaining counters,
+per-device reservation counts, and the current reservation's footprint.
+Already-completed reservation identities do not affect the remaining search.
+Partial objective values are lower bounds: every unstarted nonempty reservation
+adds at least one footprint entry. Equal scores retain the first assignment
+in constraint/config order. Large searches can still grow exponentially; no
+cutoff is used. The experimental ranking-resource argument is removed.
+
+The SDK's single-reservation path, `Request`, and CLI pass the full daemon
+status to `solve(specs, snapshot)`. Both `devices` and `reservations` arrays
+are required. Initial per-device user counts come from active reservation
+allocation sets; IDs and labels do not merge reservations. No existing claim
+is subtracted again: status availability is already net of those claims.
+Existing device assignments remain fixed; search places only new allocations.
+Placement copies nested availability maps and leaves caller-owned status intact.
+
+Sequential calls therefore pack new work onto occupied eligible devices under
+Consolidate, or prefer idle/less-shared devices under Spread. Snapshot races can
+change these preferences before grant. The daemon still accepts only explicit
+claims and checks current capacity; it does not enforce placement preferences.
+The CLI preserves attribute keys verbatim and applies value validation uniformly;
+resource naming conventions come from config, not parser aliases.
 
 ---
 
@@ -171,7 +214,7 @@ The lease fd is a normal file descriptor. Standard POSIX semantics apply.
 sets this up, sets environment variables, and replaces itself with CMD:
 
 ```bash
-reserve worker type=cuda,ram=8192 -- /path/to/model-env/bin/python worker.py
+reserve worker type=cuda,ram_mb=8192 -- /path/to/model-env/bin/python worker.py
 ```
 
 CMD inherits the fd and holds the lease while the fd remains open. A Python
@@ -203,7 +246,8 @@ Physical device names identify hardware in the config, CLI `name=` specs,
 solver, ledger, protocol, and SDK grant metadata. A CUDA name is
 `cuda:GPU-<uuid>`. The UUID is the one `nvidia-smi -L` prints, so it names one
 specific board regardless of the driver's enumeration order, and
-`CUDA_VISIBLE_DEVICES` accepts it directly. For example,
+`CUDA_VISIBLE_DEVICES` accepts it directly. This is an optional SDK hardware
+adapter convention, not a daemon config requirement. For example,
 `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py`
 claims that card. The CLI exports the name in `RESERVED_DEVICE` and
 `RESERVED_DEVICES`, passes the granted allocations in
@@ -247,6 +291,20 @@ def release(ledger, reservation_id) -> Ledger: ...
 def status(ledger) -> StatusResult: ...
 ```
 
+`Device(name, metadata, capacity)` owns immutable map snapshots;
+`DeviceAvailability(device, available)` is reused directly in status because
+its maps cannot be mutated. `DeviceAllocation(name, **resources)` validates
+claims at construction. `load_ledger()` infers string metadata and integer
+capacity from the flat config. Only a unique non-empty `name` is required;
+all other keys, including `type`, follow the same value-category rules.
+Device names are opaque ledger identities. CUDA name parsing lives in the SDK's
+launch/torch helpers, which validate hardware addresses when actually used.
+Generic acquisition and inherited lease adoption do not interpret names.
+
+`grant()` checks declared resource keys and their current availability in one
+generic loop; release restores only the claimed keys. Neither operation names
+a resource. Unknown keys, including explicit zero claims, are rejected.
+
 `grant()` does a two-pass atomic check-and-subtract. If any allocation fails, the original ledger is returned unchanged.
 
 Fully testable as plain function calls — no daemon, no sockets, no hardware required.
@@ -274,6 +332,8 @@ A request that arrives without its terminating newline only extends the transpor
 `tests/test_daemon_state.py` exercises all of this as plain function calls, with no sockets.
 
 ### IO shell (`daemon.py`)
+
+Before returning received lease descriptors to callers, the SDK validates grant records and descriptor counts and closes received descriptors on parse failure. Descriptor ownership otherwise follows the existing lease model.
 
 The shell owns the real sockets and the `select` loop. It translates readable descriptors into events, calls `daemon_state.step()`, and applies the returned effects: `CreateLease` makes a `socketpair()` and files the daemon end under the lease id, `SendLeaseFds` sends the client ends with `SCM_RIGHTS`, `SendBytes` writes a response, and the close effects close sockets and update the handle table. It also owns socket acquisition, signals, and the optional HTTP status server.
 

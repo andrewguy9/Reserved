@@ -1,0 +1,10 @@
+{
+  "devices": [
+    {
+      "name": "inference-api",
+      "type": "service",
+      "model": "example",
+      "concurrency": 2
+    }
+  ]
+}

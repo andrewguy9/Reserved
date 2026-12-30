@@ -132,24 +132,27 @@ class _StatusHandler(BaseHTTPRequestHandler):
         result = core.status(self.daemon_ref.ledger)
         rows_devices = ""
         for d in result.devices:
+            metadata = ", ".join(f"{key}={value}" for key, value in sorted(d.device.metadata.items()))
+            resources = ", ".join(
+                f"{key}={d.available[key]}/{total}" for key, total in sorted(d.device.capacity.items())
+            )
             rows_devices += (
-                f"<tr>"
-                f"<td>{escape(d.name)}</td>"
-                f"<td>{escape(d.type)}</td>"
-                f"<td>{d.available_ram_mb}/{d.ram_mb} MB</td>"
-                f"<td>{d.available_compute_units}/{d.compute_units}</td>"
-                f"</tr>\n"
+                f"<tr><td>{escape(d.device.name)}</td><td>{escape(metadata)}</td>"
+                f"<td>{escape(resources)}</td></tr>\n"
             )
         rows_reservations = ""
         now = time.time()
         for r in result.reservations:
             age = int(now - r.created_at)
             age_str = f"{age // 60}m{age % 60}s"
-            allocation_cells = [
-                f"<td>{escape(s.name)}</td>"
-                f"<td>{s.ram_mb} MB</td><td>{s.compute_units}</td>"
-                for s in r.allocations
-            ] or ["<td>—</td><td>—</td><td>—</td>"]
+            allocation_cells = []
+            for allocation in r.allocations:
+                resources = ", ".join(f"{k}={v}" for k, v in sorted(allocation.resources.items()))
+                allocation_cells.append(
+                    f"<td>{escape(allocation.name)}</td><td>{escape(resources)}</td>"
+                )
+            if not allocation_cells:
+                allocation_cells.append("<td>—</td><td>—</td>")
             rows_reservations += "".join(
                 f"<tr>"
                 f"<td>{escape(r.id)}</td>"
@@ -173,13 +176,13 @@ h2{{margin-top:1.5em}}
 <h1>reserved status</h1>
 <h2>Devices</h2>
 <table>
-<tr><th>Name</th><th>Type</th><th>RAM</th><th>Compute</th></tr>
+<tr><th>Name</th><th>Metadata</th><th>Available / capacity</th></tr>
 {rows_devices}
 </table>
 <h2>Reservations</h2>
 <table>
-<tr><th>ID</th><th>Label</th><th>Age</th><th>Device</th><th>RAM</th><th>Compute</th></tr>
-{rows_reservations if rows_reservations else '<tr><td colspan="6">(none)</td></tr>'}
+<tr><th>ID</th><th>Label</th><th>Age</th><th>Device</th><th>Resources</th></tr>
+{rows_reservations if rows_reservations else '<tr><td colspan="5">(none)</td></tr>'}
 </table>
 </body></html>
 """

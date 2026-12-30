@@ -14,20 +14,16 @@ from reserved.sdk.errors import DaemonNotRunningError
 STATUS = {
     "devices": [
         {
-            "name": "cuda:GPU-00000000-0000-0000-0000-000000000000",
-            "type": "cuda",
-            "ram_mb": 24576,
-            "available_ram_mb": 16384,
-            "compute_units": 100,
-            "available_compute_units": 75,
+            'name': 'cuda:GPU-00000000-0000-0000-0000-000000000000',
+            'metadata': {'type': 'cuda'},
+            'capacity': {'ram_mb': 24576, 'compute_units': 100},
+            'available': {'ram_mb': 16384, 'compute_units': 75},
         },
         {
-            "name": "cpu",
-            "type": "cpu",
-            "ram_mb": 65536,
-            "available_ram_mb": 65536,
-            "compute_units": 0,
-            "available_compute_units": 0,
+            'name': 'cpu',
+            'metadata': {'type': 'cpu'},
+            'capacity': {'ram_mb': 65536, 'compute_units': 0},
+            'available': {'ram_mb': 65536, 'compute_units': 0},
         },
     ],
     "reservations": [
@@ -51,15 +47,15 @@ def test_format_human_includes_devices_reservations_and_capacity(monkeypatch):
     for expected in [
         "Devices:",
         "cuda:GPU-00000000-0000-0000-0000-000000000000",
-        "16384/24576 MB",
-        "75/100 compute",
+        "ram_mb=16384/24576",
+        "compute_units=75/100",
         "cpu",
         "Reservations:",
         "abc123",
         "label=train",
         "age=1m0s",
-        "8192 MB",
-        "25 compute",
+        "ram_mb=8192",
+        "compute_units=25",
     ]:
         assert expected in out
 

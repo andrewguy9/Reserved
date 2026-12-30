@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -41,22 +42,21 @@ Options:
 
 DEVICE format: comma-separated key=value pairs. Each DEVICE is a constraint
 the solver resolves to one allocation; name= pins a specific device.
-    type=TYPE        Device type (cuda, metal, cpu)
-    ram=MB           RAM in MB (alias for ram_mb)
-    compute=N        Compute units (alias for compute_units)
+    KEY=INTEGER      Claim any configured resource
+    KEY=STRING       Match any configured string metadata
     name=NAME        Pin to a physical device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
 
 Examples:
-    reserve train type=cuda,ram=8192 -- python train.py
+    reserve calls type=service,concurrency=1 -- python client.py
     reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
     reserve dist name=cuda:GPU-...80 name=cuda:GPU-...81 -- python dist.py
 """
 
 
 def parse_device_spec(spec: str) -> DeviceConstraint:
-    """Parse a DEVICE string like 'type=cuda,ram=8192' into a DeviceConstraint."""
-    fields: dict[str, str] = {}
+    """Parse a DEVICE string, preserving attribute names exactly as written."""
+    attributes = {}
     for part in spec.split(","):
         part = part.strip()
         if not part:
@@ -64,24 +64,32 @@ def parse_device_spec(spec: str) -> DeviceConstraint:
         if "=" not in part:
             raise SystemExit(f"error: invalid device field {part!r} (expected key=value)")
         key, _, value = part.partition("=")
-        fields[key.strip()] = value.strip()
-
-    return DeviceConstraint(
-        type=fields.get("type"),
-        name=fields.get("name"),
-        ram_mb=int(fields.get("ram", fields.get("ram_mb", 0))),
-        compute_units=int(fields.get("compute", fields.get("compute_units", 0))),
-    )
+        key = key.strip()
+        if not key or key in attributes:
+            usage_error(f"invalid or duplicate device field {key!r}")
+        value = value.strip()
+        if key == "name":
+            attributes[key] = value
+            continue
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = value
+        attributes[key] = parsed
+    try:
+        return DeviceConstraint(**attributes)
+    except (TypeError, ValueError) as exc:
+        usage_error(str(exc))
 
 
 def build_reserve_request(
     label: str,
     constraints: list[DeviceConstraint],
     solver: ConsolidateSolver | SpreadSolver,
-    devices: list[dict],
+    status: dict,
 ) -> ReserveRequest:
-    """Resolve the CLI's constraints against *devices* from a status reply."""
-    return solver.solve([(label, constraints)], devices)
+    """Resolve constraints using device capacity and active reservation context."""
+    return solver.solve([(label, constraints)], status)
 
 
 def build_exec_env(
@@ -126,7 +134,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
 
     try:
-        req = build_reserve_request(label, constraints, solver, status["devices"])
+        req = build_reserve_request(label, constraints, solver, status)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         sys.exit(1)

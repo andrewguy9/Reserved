@@ -68,7 +68,7 @@ budget. The worker adopts the lease and runs a small tensor operation on the
 granted GPU as logical `cuda:0`.
 
 ```bash
-reserve cuda-demo type=cuda,ram=1024 -- python examples/cuda_job.py
+reserve cuda-demo type=cuda,ram_mb=1024 -- python examples/cuda_job.py
 ```
 
 ### Two distinct cards
@@ -79,7 +79,7 @@ Two `type=cuda` constraints can share a card under the default solver. Naming th
 guarantees distinct grants.
 
 ```bash
-reserve cuda-dual-demo name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram=1024 -- python examples/cuda_job.py
+reserve cuda-dual-demo name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram_mb=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram_mb=1024 -- python examples/cuda_job.py
 ```
 
 The worker prints one physical-to-logical mapping per grant. For example, if
@@ -110,3 +110,20 @@ While it is waiting, inspect the held reservation:
 ```bash
 reserve-status
 ```
+
+## Open vocabulary experiment
+
+[open_vocabulary.json](open_vocabulary.json) configures a service with string
+`model` metadata and a `concurrency` counter. No GPU or actual service is
+needed to exercise its cooperative accounting:
+
+```bash
+reserved --config examples/open_vocabulary.json --socket /tmp/reserved-vocabulary.sock
+# In another terminal:
+reserve --socket /tmp/reserved-vocabulary.sock first type=service,model=example,concurrency=1 -- sleep 30
+# Each process above holds one of two slots. A third simultaneous claim fails.
+reserve-status --socket /tmp/reserved-vocabulary.sock
+```
+
+Stop the demo daemon after testing. The counter bounds only cooperating
+callers; Reserved does not contact or enforce access to the service.

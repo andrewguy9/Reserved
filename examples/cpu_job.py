@@ -11,7 +11,7 @@ import sys
 from reserved.sdk import DeviceConstraint, Reservation
 
 
-with Reservation("cpu-example", DeviceConstraint("cpu", ram_mb=256)) as reservation:
+with Reservation("cpu-example", DeviceConstraint(type="cpu", ram_mb=256)) as reservation:
     reservation.check()
     print(f"holding 256 MB on {reservation.devices[0].name}", flush=True)
     subprocess.run([sys.executable, "-m", "reserved.bin.reserve_status"], check=True)
