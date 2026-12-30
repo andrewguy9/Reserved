@@ -206,6 +206,11 @@ another resource positively. The solver skips candidates whose resolved claims
 are all zero. A reservation with no `DEVICE` arguments remains valid and claims
 no devices.
 
+Every supplied field must be satisfied. Other field names survive parsing, but
+the built-in solvers reject them as unsatisfiable, including alongside valid
+wildcards. For example, `reserve typo 'type=cpu,ram=*,rma=512' -- true` exits 1
+without acquiring a reservation or running `true`.
+
 ```bash
 # Any CUDA device with 8GB VRAM
 reserve infer type=cuda,ram=8192 -- python infer.py

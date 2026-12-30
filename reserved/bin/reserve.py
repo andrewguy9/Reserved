@@ -47,6 +47,7 @@ the solver resolves to one allocation; name= pins a specific device.
     compute=N|*      Compute units, or full configured budget (alias for compute_units)
     name=NAME        Pin to a physical device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
+    Other fields are retained but cannot be satisfied by the built-in solvers.
 
 Each DEVICE must resolve to positive RAM or compute; omitted resource fields are zero.
 
@@ -87,6 +88,10 @@ def parse_device_spec(spec: str) -> DeviceConstraint:
             compute_units=_parse_resource_amount(
                 fields.get("compute", fields.get("compute_units", "0")), "compute_units",
             ),
+            extra_fields={
+                key: value for key, value in fields.items()
+                if key not in {"type", "name", "ram", "ram_mb", "compute", "compute_units"}
+            },
         )
     except ValueError as exc:
         usage_error(str(exc))

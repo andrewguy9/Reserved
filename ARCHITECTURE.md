@@ -43,6 +43,12 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
 
 Every field narrows the choice: `type` matches the device config, `name` pins one physical device, and `ram_mb` and `compute_units` must fit its available capacity. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
 
+The CLI normalizes `ram` and `compute` to `ram_mb` and `compute_units`, and
+retains unrecognized fields in `DeviceConstraint.extra_fields`. Both built-in
+solvers treat a constraint with extra fields as unsatisfiable: they cannot turn
+those fields into supported allocations. They reject the whole request before
+submission, leaving device status and caller-owned constraints unchanged.
+
 Omitted resource fields are zero, so a type-only or name-only constraint is
 invalid. Both built-in solvers and `core.grant()` use the same resource-claim
 validator in `core.py`. Solvers raise `ValueError`, exposed as `ReservationError`

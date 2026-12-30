@@ -9,7 +9,7 @@ Public API:
   Reservation.popen_python(env_dir, module, *args, **kwargs)  # python -P -m from another environment
   Reservation.child_env(base_env)     # launcher variables for such a child
   Reservation.lease_fd                # descriptor for a custom launcher
-  DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)
+  DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0, extra_fields=None)
   torch_device(allocation)   # PyTorch device for one granted DeviceAllocation
   torch_cuda_uuid(properties)  # GPU-<uuid> of a torch CUDA device
 """
@@ -25,7 +25,7 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from reserved import protocol
@@ -71,11 +71,14 @@ class DeviceConstraint:
     constraint into a DeviceAllocation with explicit integer amounts.
     At least one resolved amount must be positive; zero-resource constraints
     raise ReservationError on acquisition.
+    ``extra_fields`` retains unrecognized fields; the built-in solvers cannot
+    satisfy them and reject the constraint rather than ignore them.
     """
     type: str | None = None
     name: str | None = None
     ram_mb: int | Literal["*"] = 0
     compute_units: int | Literal["*"] = 0
+    extra_fields: dict[str, str] = field(default_factory=dict)
 
     def __init__(
         self,
@@ -84,6 +87,7 @@ class DeviceConstraint:
         name: str | None = None,
         ram_mb: int | Literal["*"] = 0,
         compute_units: int | Literal["*"] = 0,
+        extra_fields: Mapping[str, str] | None = None,
     ) -> None:
         for field, value in (("ram_mb", ram_mb), ("compute_units", compute_units)):
             if value != "*" and (
@@ -94,6 +98,7 @@ class DeviceConstraint:
         self.name = name
         self.ram_mb = ram_mb
         self.compute_units = compute_units
+        self.extra_fields = dict(extra_fields) if extra_fields is not None else {}
 
 
 # ---------------------------------------------------------------------------

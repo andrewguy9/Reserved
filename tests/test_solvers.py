@@ -48,6 +48,23 @@ DEVICES = [
 
 
 @pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
+@pytest.mark.parametrize("value", ["512", "0", ""])
+def test_unknown_fields_make_the_whole_request_unsatisfiable(solver, value):
+    devices = deepcopy(DEVICES)
+    constraints = [
+        DeviceConstraint("cpu", ram_mb=256),
+        DeviceConstraint("cpu", ram_mb=128, extra_fields={"rma": value}),
+    ]
+    original_constraints = deepcopy(constraints)
+
+    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
+        solver.solve([("job", constraints)], devices)
+
+    assert devices == DEVICES
+    assert constraints == original_constraints
+
+
+@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
 @pytest.mark.parametrize("fields", [
     {}, {"type": "cuda"}, {"type": "metal"}, {"type": "cpu"},
     {"name": DEVICES[0]["name"]},
@@ -244,6 +261,24 @@ class TestSpreadSolver:
 @pytest.fixture(params=[ConsolidateSolver, SpreadSolver])
 def solver(request):
     return request.param()
+
+
+@pytest.mark.parametrize("unknown_value", ["512", "*"])
+def test_unknown_fields_make_a_wildcard_request_unsatisfiable(solver, unknown_value):
+    devices = deepcopy(DEVICES)
+    constraints = [
+        DeviceConstraint("cpu", ram_mb=256),
+        DeviceConstraint(
+            "cuda", ram_mb="*", compute_units="*", extra_fields={"rma": unknown_value},
+        ),
+    ]
+    original_constraints = deepcopy(constraints)
+
+    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
+        solver.solve([("job", constraints)], devices)
+
+    assert devices == DEVICES
+    assert constraints == original_constraints
 
 
 def test_wildcards_resolve_each_candidates_totals_before_ranking(solver):

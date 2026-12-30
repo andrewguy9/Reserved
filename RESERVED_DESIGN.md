@@ -158,7 +158,14 @@ constraint: type=cuda  compute_units=40
 constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192   # a name pins one physical device
 ```
 
-A constraint has exactly four fields: `type`, `name`, `ram_mb`, and `compute_units`. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+A constraint has four supported fields: `type`, `name`, `ram_mb`, and `compute_units`. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+
+The CLI accepts `ram` and `compute` as aliases for `ram_mb` and `compute_units`.
+It preserves other fields in `DeviceConstraint.extra_fields` rather than dropping
+them. Neither built-in solver can satisfy such fields, so solving fails for the
+entire request before acquiring any reservation. Permissive parsing must not
+weaken a caller's requirements: `type=cpu,ram=256,rma=512` must fail even when
+the recognized RAM amount fits.
 
 Omitted resource amounts default to zero. A type-only or name-only constraint
 therefore fails; specify, for example, `type=cuda,ram=8192` or
@@ -743,7 +750,7 @@ checkpoint, lora = req.acquire()
 
 Label is required and positional. Every other positional argument is a `DeviceConstraint`; anything else is a `TypeError`. All allocations share the same lease fd and are released together.
 
-**`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)`**
+**`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0, extra_fields=None)`**
 
 `type` may be omitted (`None`) to match any device type; `name` pins one physical
 device. Resource amounts default to zero. After wildcard expansion, at least one
@@ -758,6 +765,11 @@ at construction. For example:
 ```python
 DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb="*", compute_units="*")
 ```
+
+`extra_fields` is a mapping of unrecognized field names to string values. The
+constraint copies the mapping. The built-in solvers reject constraints with any
+extra field, even when its value is empty, zero, or `*`, and even when the
+supported resource amounts use wildcards.
 
 **`Reservation` fields and methods after `acquire()`:**
 

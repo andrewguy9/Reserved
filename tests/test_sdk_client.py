@@ -98,6 +98,14 @@ def test_reservation_rejects_arguments_that_are_not_constraints():
         Reservation("job", DeviceAllocation("cpu", ram_mb=1024))
 
 
+def test_device_constraint_copies_extra_fields():
+    fields = {"rma": "512"}
+    constraint = client_module.DeviceConstraint("cpu", extra_fields=fields)
+    fields["rma"] = "1024"
+
+    assert constraint.extra_fields == {"rma": "512"}
+
+
 def test_reservation_release_closes_lease_socket_and_is_idempotent():
     client_sock, daemon_sock = socket.socketpair()
     try:
