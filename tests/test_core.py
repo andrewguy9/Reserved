@@ -220,20 +220,20 @@ class TestGrantSuccess:
         ledger = make_ledger()
         ids = set()
         for i in range(20):
-            req = simple_request(f"job-{i}", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0)
+            req = simple_request(f"job-{i}", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=1)
             _, result = grant(ledger, req)
             ids.add(result.reservations[0].reservation_id)
         # Very unlikely to collide for 20 calls.
         assert len(ids) >= 18
 
-    def test_grant_with_zero_resources(self):
-        """Granting 0 MB / 0 compute is valid."""
+    def test_grant_without_device_allocations(self):
+        """A marker reservation makes no claim on a device."""
         ledger = make_ledger()
-        req = simple_request("marker", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0, compute_units=0)
+        req = ReserveRequest((ReservationRequest("marker", ()),))
         new_ledger, result = grant(ledger, req)
         assert result.ok
-        avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available_ram_mb == 24576  # unchanged
+        assert result.reservations[0].allocations == ()
+        assert new_ledger.availability == ledger.availability
 
     def test_multiple_grants_accumulate(self):
         ledger = make_ledger()
@@ -253,7 +253,7 @@ class TestGrantSuccess:
     def test_created_at_is_recent(self):
         before = time.time()
         ledger = make_ledger()
-        req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0)
+        req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=1)
         _, result = grant(ledger, req)
         after = time.time()
         ts = result.reservations[0].created_at
@@ -265,6 +265,45 @@ class TestGrantSuccess:
 # ---------------------------------------------------------------------------
 
 class TestGrantFailure:
+    @pytest.mark.parametrize("ram_mb,compute_units", [(-1, 1), (1, -1), (True, 0), (0, 0.5)])
+    def test_invalid_resource_budgets_leave_ledger_unchanged(self, ram_mb, compute_units):
+        ledger = make_ledger()
+        req = simple_request("invalid", SIMPLE_CONFIG["devices"][0]["name"], ram_mb, compute_units)
+        new_ledger, result = grant(ledger, req)
+        assert isinstance(result, GrantFailure)
+        assert "nonnegative integer" in result.error
+        assert new_ledger is ledger
+        assert new_ledger == make_ledger()
+
+    @pytest.mark.parametrize("name", [SIMPLE_CONFIG["devices"][0]["name"], "cpu"])
+    def test_device_allocation_without_resources_is_rejected(self, name):
+        ledger = make_ledger()
+        req = simple_request("empty", name, ram_mb=0, compute_units=0)
+        new_ledger, result = grant(ledger, req)
+        assert isinstance(result, GrantFailure)
+        assert "must claim positive" in result.error
+        assert name in result.error
+        assert "empty" in result.error
+        assert new_ledger is ledger
+        assert new_ledger == make_ledger()
+
+    @pytest.mark.parametrize("separate_reservations", [False, True])
+    def test_empty_device_claim_rejects_whole_request(self, separate_reservations):
+        ledger = make_ledger()
+        positive = DeviceAllocation(SIMPLE_CONFIG["devices"][0]["name"], ram_mb=1)
+        empty = DeviceAllocation("cpu")
+        reservations = (ReservationRequest("job", (positive, empty)),)
+        if separate_reservations:
+            reservations = (
+                ReservationRequest("first", (positive,)),
+                ReservationRequest("job", (empty,)),
+            )
+        new_ledger, result = grant(ledger, ReserveRequest(reservations))
+        assert isinstance(result, GrantFailure)
+        assert "must claim positive" in result.error
+        assert new_ledger is ledger
+        assert new_ledger == make_ledger()
+
     def test_insufficient_ram(self):
         ledger = make_ledger()
         req = simple_request("toobig", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=99999)

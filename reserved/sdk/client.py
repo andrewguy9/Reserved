@@ -67,6 +67,8 @@ class DeviceConstraint:
     configured type, ``name`` pins one physical device, and ``ram_mb`` and
     ``compute_units`` must fit in its available capacity. The solver turns
     each constraint into a DeviceAllocation naming the chosen device.
+    Resource amounts must be nonnegative integers, with at least one positive.
+    A zero-resource constraint raises ReservationError on acquisition.
     """
     type: str | None = None
     name: str | None = None
@@ -278,8 +280,8 @@ class Reservation:
 
     Can also be acquired manually:
 
-        r = Reservation("train", DeviceConstraint("cuda"))
-        r = r.acquire_single()   # returns self after acquiring
+        r = Reservation("train", DeviceConstraint("cuda", ram_mb=16384))
+        (r,) = Request(r).acquire()
         ...
         r.release()
     """

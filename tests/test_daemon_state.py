@@ -257,6 +257,28 @@ def test_malformed_reserve_closes_transport_without_corrupting_state():
     assert "conn-1" not in next_state.transports
 
 
+@pytest.mark.parametrize("resources", [{}, {"ram_mb": 0, "compute_units": 0}])
+def test_zero_resource_device_claim_creates_no_lease_or_accounting(resources):
+    state = accept(make_state())
+    wire = protocol.encode({"op": "reserve", "reservations": [
+        {"label": "valid", "allocations": [
+            {"name": CONFIG["devices"][0]["name"], "ram_mb": 1},
+        ]},
+        {"label": "empty", "allocations": [
+            {"name": CONFIG["devices"][1]["name"], **resources},
+        ]},
+    ]})
+    next_state, effects = step(state, TransportReceived("conn-1", wire))
+    send = effect_of_type(effects, SendBytes)
+    response = protocol.decode(send.data)
+    assert response["ok"] is False
+    assert "must claim positive" in response["error"]
+    assert next_state.ledger is state.ledger
+    assert next_state.leases == state.leases == {}
+    assert effects == (send, CloseTransport("conn-1"))
+    assert "conn-1" not in next_state.transports
+
+
 def test_lease_close_releases_only_the_matching_reservation():
     initial = make_state()
     state = accept(initial)

@@ -186,6 +186,15 @@ def _availability_index(ledger: Ledger) -> dict[str, int]:
     return {da.device.name: i for i, da in enumerate(ledger.availability)}
 
 
+def validate_resource_claim(ram_mb: int, compute_units: int) -> None:
+    """Require nonnegative integer budgets with at least one positive claim."""
+    for field, value in (("ram_mb", ram_mb), ("compute_units", compute_units)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"{field} must be a nonnegative integer")
+    if ram_mb == 0 and compute_units == 0:
+        raise ValueError("device allocation must claim positive ram_mb or compute_units")
+
+
 def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]:
     """
     Attempt to grant all reservations in *request* atomically.
@@ -208,6 +217,13 @@ def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]
         for allocation in res_req.allocations:
             if allocation.name not in idx:
                 return _fail(f"unknown device: {allocation.name!r}")
+            try:
+                validate_resource_claim(allocation.ram_mb, allocation.compute_units)
+            except ValueError as exc:
+                return _fail(
+                    f"invalid allocation on {allocation.name!r} "
+                    f"for reservation {res_req.label!r}: {exc}"
+                )
             i = idx[allocation.name]
             da = avail[i]
             if allocation.name not in saved:

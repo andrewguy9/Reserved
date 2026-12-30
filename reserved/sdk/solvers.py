@@ -22,6 +22,7 @@ from ..core import (
     DeviceAllocation,
     ReservationRequest,
     ReserveRequest,
+    validate_resource_claim,
 )
 
 
@@ -54,7 +55,7 @@ def _place(
 
     Capacity is simulated as constraints are placed, so later constraints see
     what earlier ones in the same request have already claimed. Raises
-    ValueError when no device satisfies a constraint.
+    ValueError for an invalid resource claim or when no device satisfies a constraint.
     """
     avail: dict[str, dict] = {d["name"]: dict(d) for d in devices}
 
@@ -62,6 +63,12 @@ def _place(
     for label, constraints in reservations:
         allocations: list[DeviceAllocation] = []
         for constraint in constraints:
+            try:
+                validate_resource_claim(constraint.ram_mb, constraint.compute_units)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid constraint {constraint!r} for reservation {label!r}: {exc}"
+                ) from exc
             candidates = [d for d in avail.values() if _matches(d, constraint)]
             if not candidates:
                 raise ValueError(
