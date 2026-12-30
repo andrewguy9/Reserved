@@ -33,15 +33,32 @@ from ..core import (
 DeviceStatusDict = dict  # keys: name, type, ram_mb, available_ram_mb, etc.
 
 
+def _resolve_allocation(device: DeviceStatusDict, constraint: "DeviceConstraint") -> DeviceAllocation:
+    """Expand wildcards to this device's configured totals, independent of availability."""
+    return DeviceAllocation(
+        name=device["name"],
+        ram_mb=device["ram_mb"] if constraint.ram_mb == "*" else constraint.ram_mb,
+        compute_units=(
+            device["compute_units"] if constraint.compute_units == "*" else constraint.compute_units
+        ),
+    )
+
+
 def _matches(device: DeviceStatusDict, constraint: "DeviceConstraint") -> bool:
     """Return True if *device* satisfies every field of *constraint*."""
     if constraint.name is not None and device["name"] != constraint.name:
         return False
     if constraint.type is not None and device["type"] != constraint.type:
         return False
-    if device["available_ram_mb"] < constraint.ram_mb:
+    allocation = _resolve_allocation(device, constraint)
+    try:
+        validate_resource_claim(allocation.ram_mb, allocation.compute_units)
+    except ValueError:
+        # An empty wildcard expansion only disqualifies this candidate.
         return False
-    if device["available_compute_units"] < constraint.compute_units:
+    if device["available_ram_mb"] < allocation.ram_mb:
+        return False
+    if device["available_compute_units"] < allocation.compute_units:
         return False
     return True
 
@@ -63,12 +80,15 @@ def _place(
     for label, constraints in reservations:
         allocations: list[DeviceAllocation] = []
         for constraint in constraints:
-            try:
-                validate_resource_claim(constraint.ram_mb, constraint.compute_units)
-            except ValueError as exc:
-                raise ValueError(
-                    f"invalid constraint {constraint!r} for reservation {label!r}: {exc}"
-                ) from exc
+            # Numeric claims can be validated without a device. Wildcard claims
+            # must be checked per candidate after expansion in _matches().
+            if constraint.ram_mb != "*" and constraint.compute_units != "*":
+                try:
+                    validate_resource_claim(constraint.ram_mb, constraint.compute_units)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"invalid constraint {constraint!r} for reservation {label!r}: {exc}"
+                    ) from exc
             candidates = [d for d in avail.values() if _matches(d, constraint)]
             if not candidates:
                 raise ValueError(
@@ -76,13 +96,10 @@ def _place(
                     f"for reservation {label!r}"
                 )
             best = choose(candidates)
-            allocations.append(DeviceAllocation(
-                name=best["name"],
-                ram_mb=constraint.ram_mb,
-                compute_units=constraint.compute_units,
-            ))
-            avail[best["name"]]["available_ram_mb"] -= constraint.ram_mb
-            avail[best["name"]]["available_compute_units"] -= constraint.compute_units
+            allocation = _resolve_allocation(best, constraint)
+            allocations.append(allocation)
+            avail[best["name"]]["available_ram_mb"] -= allocation.ram_mb
+            avail[best["name"]]["available_compute_units"] -= allocation.compute_units
         res_requests.append(ReservationRequest(label=label, allocations=tuple(allocations)))
 
     return ReserveRequest(reservations=tuple(res_requests))

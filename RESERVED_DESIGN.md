@@ -220,8 +220,28 @@ The SDK and CLI accept device constraints, which a solver resolves to allocation
 | --- | --- |
 | type | Device must be this type (`cuda`, `metal`, or `cpu`) |
 | name | Device must be this physical device |
-| ram_mb | Device must have at least this much available RAM |
-| compute_units | Device must have at least this many available compute units |
+| ram_mb | RAM to claim; a non-negative integer or `*` for the device's configured total |
+| compute_units | Compute units to claim; a non-negative integer or `*` for the device's configured total |
+
+For each candidate device, the solver expands `*` to the configured total of
+that resource and checks that the entire amount is available. This lets callers
+claim a full budget without knowing the device's size, including when pinning
+by name. A 24 GB device with only 8 GB available cannot satisfy `ram_mb=*`.
+RAM and compute expand independently and can be mixed with numeric amounts.
+Omitted amounts remain zero; a configured zero budget expands to zero. Each
+candidate's resolved allocation must claim a positive amount of at least one
+resource. An all-zero expansion makes that candidate ineligible; the solver
+can still choose another candidate with a positive budget. A zero expansion
+of one resource is valid when another resource in the allocation is positive.
+The solver accounts for expanded claims across the whole request and submits
+only integer allocations. The daemon retains its atomic capacity check.
+
+```bash
+reserve train 'type=cuda,ram_mb=*,compute=*' -- python train.py
+```
+
+Quote wildcard specs so the shell passes `*` literally. `ram` and `compute`
+remain aliases for `ram_mb` and `compute_units`.
 
 **Constraint-based (SDK resolves before submitting):**
 
@@ -726,10 +746,18 @@ Label is required and positional. Every other positional argument is a `DeviceCo
 **`DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0)`**
 
 `type` may be omitted (`None`) to match any device type; `name` pins one physical
-device. Resource amounts default to zero and must be nonnegative integers, with
-at least one positive amount that fits in the device's available capacity.
+device. Resource amounts default to zero. After wildcard expansion, at least one
+amount must be positive and all amounts must fit in the device's available capacity.
 Acquisition raises `ReservationError` for a constraint with no resource claim.
 Use a reservation with no constraints to claim no devices.
+
+Each resource amount accepts a non-negative integer or the string `"*"` for
+the chosen device's full configured capacity. Invalid amounts raise `ValueError`
+at construction. For example:
+
+```python
+DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb="*", compute_units="*")
+```
 
 **`Reservation` fields and methods after `acquire()`:**
 

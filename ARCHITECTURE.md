@@ -49,6 +49,19 @@ validator in `core.py`. Solvers raise `ValueError`, exposed as `ReservationError
 by SDK acquisition and as an error with exit status 1 by the CLI. Direct explicit
 requests are also checked by the daemon through `core.grant()`.
 
+Resource amounts accept non-negative integers or `"*"`. A wildcard expands
+to each candidate device's configured total for that resource before checking
+eligibility. The selected device's resolved integer amounts are emitted in
+the allocation and subtracted from simulated availability, including across
+reservations in the same request. Later claims must still fit. RAM and compute
+resolve independently; omitted amounts remain zero, and a zero configured
+budget expands to zero. Candidates whose resolved claims are all zero are
+ineligible; other candidates may still satisfy the constraint. Ranking stays
+the same after filtering. The CLI accepts the same wildcard through both
+resource aliases; Python callers pass `"*"` to
+`DeviceConstraint`. The daemon receives only explicit integers and re-checks
+current capacity when granting, so a stale status snapshot can still be rejected.
+
 ### Constraint solvers
 
 | Solver | Behaviour | Default |

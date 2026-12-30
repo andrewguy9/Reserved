@@ -29,6 +29,26 @@ def test_parse_device_spec_name_pins_the_device():
     )
 
 
+@pytest.mark.parametrize("spec, expected", [
+    ("ram=*,compute=*", DeviceConstraint(name="cpu", ram_mb="*", compute_units="*")),
+    ("ram_mb=*,compute_units=*", DeviceConstraint(name="cpu", ram_mb="*", compute_units="*")),
+    ("ram=*,compute=12", DeviceConstraint(name="cpu", ram_mb="*", compute_units=12)),
+    ("ram_mb=1234,compute=*", DeviceConstraint(name="cpu", ram_mb=1234, compute_units="*")),
+])
+def test_parse_device_spec_accepts_wildcards_with_both_aliases(spec, expected):
+    assert parse_device_spec(f"name=cpu,{spec}") == expected
+
+
+@pytest.mark.parametrize("field", ["ram", "ram_mb", "compute", "compute_units"])
+@pytest.mark.parametrize("value", ["**", "100%", "all", "-1", "1.5"])
+def test_invalid_resource_amount_is_a_usage_error(field, value, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["job", f"name=cpu,{field}={value}", "--", "true"])
+
+    assert exc.value.code == 2
+    assert "non-negative integer or '*'" in capsys.readouterr().err
+
+
 def test_parse_device_spec_rejects_fields_without_key_value_shape():
     with pytest.raises(SystemExit):
         parse_device_spec("type=cuda,ram")
@@ -51,6 +71,19 @@ STATUS_DEVICES = [
     {"name": "cpu", "type": "cpu",
      "ram_mb": 4096, "available_ram_mb": 4096, "compute_units": 0, "available_compute_units": 0},
 ]
+
+
+def test_cli_wildcards_build_an_explicit_request():
+    req = build_reserve_request(
+        "job", [parse_device_spec("type=cuda,ram_mb=*,compute=*")],
+        ConsolidateSolver(), STATUS_DEVICES,
+    )
+
+    assert req.reservations == (
+        ReservationRequest(label="job", allocations=(
+            DeviceAllocation(STATUS_DEVICES[0]["name"], 8192, 100),
+        )),
+    )
 
 
 def test_build_reserve_request_resolves_named_constraints_in_order():

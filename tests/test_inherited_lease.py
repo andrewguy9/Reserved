@@ -167,7 +167,7 @@ def daemon_env():
         socket_path = str(Path(directory) / "daemon.sock")
         config = Path(directory) / "devices.json"
         config.write_text(json.dumps({"devices": [
-            {"name": "cpu", "type": "cpu", "ram_mb": 1024},
+            {"name": "cpu", "type": "cpu", "ram_mb": 1024, "compute_units": 8},
             {"name": CUDA2, "type": "cuda", "ram_mb": 1024},
             {"name": CUDA5, "type": "cuda", "ram_mb": 1024},
         ]}))
@@ -193,6 +193,107 @@ def daemon_env():
             finally:
                 daemon.terminate()
                 daemon.communicate(timeout=5)
+
+
+def test_sdk_wildcards_claim_and_return_full_configured_capacity(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    initial_devices = client._query_status(socket_path)["devices"]
+    with sdk.Reservation(
+        "whole", sdk.DeviceConstraint(name="cpu", ram_mb="*", compute_units="*"),
+        socket_path=socket_path,
+    ) as lease:
+        assert lease.devices == [sdk.DeviceAllocation("cpu", 1024, 8)]
+        status = client._query_status(socket_path)
+        cpu = next(d for d in status["devices"] if d["name"] == "cpu")
+        assert (cpu["available_ram_mb"], cpu["available_compute_units"]) == (0, 0)
+        lease.check()
+
+    _wait_for_no_reservations(socket_path)
+    assert client._query_status(socket_path)["devices"] == initial_devices
+
+
+def test_launcher_passes_resolved_wildcard_amounts_to_worker(daemon_env):
+    result = subprocess.run(
+        [sys.executable, "-m", "reserved.bin.reserve", "whole", "name=cpu,ram=*,compute=*",
+         "--", sys.executable, "-c",
+         "import os; print(os.environ['RESERVED_GRANTED_ALLOCATIONS'])"],
+        env=daemon_env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [{"name": "cpu", "ram_mb": 1024, "compute_units": 8}]
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    _wait_for_no_reservations(socket_path)
+    cpu = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == "cpu")
+    assert (cpu["available_ram_mb"], cpu["available_compute_units"]) == (1024, 8)
+
+
+def test_sdk_full_ram_claim_allows_a_zero_compute_wildcard(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    initial_devices = client._query_status(socket_path)["devices"]
+    with sdk.Reservation(
+        "whole", sdk.DeviceConstraint(name=CUDA2, ram_mb="*", compute_units="*"),
+        socket_path=socket_path,
+    ) as lease:
+        assert lease.devices == [sdk.DeviceAllocation(CUDA2, 1024, 0)]
+        device = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == CUDA2)
+        assert (device["available_ram_mb"], device["available_compute_units"]) == (0, 0)
+        lease.check()
+    _wait_for_no_reservations(socket_path)
+    assert client._query_status(socket_path)["devices"] == initial_devices
+
+
+def test_sdk_zero_wildcard_rejects_the_whole_request(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    valid = sdk.Reservation("valid", sdk.DeviceConstraint(name="cpu", ram_mb=1))
+    empty = sdk.Reservation("empty", sdk.DeviceConstraint(name=CUDA2, compute_units="*"))
+    try:
+        with pytest.raises(sdk.ReservationError, match="no device satisfies"):
+            sdk.Request(valid, empty, socket_path=socket_path).acquire()
+        assert valid.reservation_id is None
+        assert empty.reservation_id is None
+        assert client._query_status(socket_path) == before
+    finally:
+        valid.release()
+        empty.release()
+
+
+def test_launcher_rejects_a_zero_wildcard_without_running_the_worker(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    result = subprocess.run(
+        [sys.executable, "-m", "reserved.bin.reserve", "empty", f"name={CUDA2},compute=*",
+         "--", sys.executable, "-c", "print('worker ran')"],
+        env=daemon_env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert "no device satisfies" in result.stderr
+    assert result.stdout == ""
+    assert client._query_status(socket_path) == before
+
+
+@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
+def test_daemon_rechecks_full_capacity_claim_after_a_stale_snapshot(
+    daemon_env, monkeypatch, resource,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    snapshot = client._query_status(socket_path)
+    with sdk.Reservation(
+        "other", sdk.DeviceConstraint(name="cpu", **{resource: 1}), socket_path=socket_path,
+    ):
+        before = client._query_status(socket_path)
+        with monkeypatch.context() as patch:
+            patch.setattr(client, "_query_status", lambda path: snapshot)
+            with pytest.raises(sdk.ReservationError, match="insufficient"):
+                with sdk.Reservation(
+                    "whole", sdk.DeviceConstraint(name="cpu", ram_mb="*", compute_units="*"),
+                    socket_path=socket_path,
+                ):
+                    pytest.fail("the daemon granted a full claim against occupied capacity")
+
+        assert client._query_status(socket_path) == before
+    _wait_for_no_reservations(socket_path)
 
 
 @pytest.mark.parametrize("mode", ["normal", "exception"])
