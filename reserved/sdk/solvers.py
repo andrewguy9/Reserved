@@ -32,15 +32,27 @@ from ..core import (
 DeviceStatusDict = dict  # keys: name, type, ram_mb, available_ram_mb, etc.
 
 
+def _resolve_allocation(device: DeviceStatusDict, constraint: "DeviceConstraint") -> DeviceAllocation:
+    """Expand wildcards to this device's configured totals, independent of availability."""
+    return DeviceAllocation(
+        name=device["name"],
+        ram_mb=device["ram_mb"] if constraint.ram_mb == "*" else constraint.ram_mb,
+        compute_units=(
+            device["compute_units"] if constraint.compute_units == "*" else constraint.compute_units
+        ),
+    )
+
+
 def _matches(device: DeviceStatusDict, constraint: "DeviceConstraint") -> bool:
     """Return True if *device* satisfies every field of *constraint*."""
     if constraint.name is not None and device["name"] != constraint.name:
         return False
     if constraint.type is not None and device["type"] != constraint.type:
         return False
-    if device["available_ram_mb"] < constraint.ram_mb:
+    allocation = _resolve_allocation(device, constraint)
+    if device["available_ram_mb"] < allocation.ram_mb:
         return False
-    if device["available_compute_units"] < constraint.compute_units:
+    if device["available_compute_units"] < allocation.compute_units:
         return False
     return True
 
@@ -69,13 +81,10 @@ def _place(
                     f"for reservation {label!r}"
                 )
             best = choose(candidates)
-            allocations.append(DeviceAllocation(
-                name=best["name"],
-                ram_mb=constraint.ram_mb,
-                compute_units=constraint.compute_units,
-            ))
-            avail[best["name"]]["available_ram_mb"] -= constraint.ram_mb
-            avail[best["name"]]["available_compute_units"] -= constraint.compute_units
+            allocation = _resolve_allocation(best, constraint)
+            allocations.append(allocation)
+            avail[best["name"]]["available_ram_mb"] -= allocation.ram_mb
+            avail[best["name"]]["available_compute_units"] -= allocation.compute_units
         res_requests.append(ReservationRequest(label=label, allocations=tuple(allocations)))
 
     return ReserveRequest(reservations=tuple(res_requests))

@@ -38,6 +38,17 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
 
 Every field narrows the choice: `type` matches the device config, `name` pins one physical device, and `ram_mb` and `compute_units` must fit its available capacity. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
 
+Resource amounts accept non-negative integers or `"*"`. A wildcard expands
+to each candidate device's configured total for that resource before checking
+eligibility. The selected device's resolved integer amounts are emitted in
+the allocation and subtracted from simulated availability, including across
+reservations in the same request. Later claims must still fit. RAM and compute
+resolve independently; omitted amounts remain zero, and a zero configured
+budget expands to zero. Ranking stays the same after filtering. The CLI accepts
+the same wildcard through both resource aliases; Python callers pass `"*"` to
+`DeviceConstraint`. The daemon receives only explicit integers and re-checks
+current capacity when granting, so a stale status snapshot can still be rejected.
+
 ### Constraint solvers
 
 | Solver | Behaviour | Default |
