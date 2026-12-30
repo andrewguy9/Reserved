@@ -11,12 +11,19 @@ import types
 import pytest
 
 from reserved.core import DeviceAllocation
-from reserved.sdk.client import Reservation, _connect, _python_environment, torch_device
+from reserved.sdk.client import DeviceConstraint, Reservation, _connect, _python_environment, torch_device
 from reserved.sdk.errors import DaemonNotRunningError, ReservationError, ReservationExpiredError
 import reserved.sdk.client as client_module
 from tests.cuda_support import cuda_name, fake_torch
 
 CUDA0, CUDA1, CUDA2, CUDA5 = (cuda_name(n) for n in (0, 1, 2, 5))
+
+
+@pytest.mark.parametrize("field", ["ram_mb", "compute_units"])
+@pytest.mark.parametrize("value", ["all", "**", "100%", "123", -1, True, 1.5, None])
+def test_device_constraint_rejects_invalid_resource_amounts(field, value):
+    with pytest.raises(ValueError, match=rf"{field} must be a non-negative integer or '\*'"):
+        DeviceConstraint("cuda", **{field: value})
 
 
 def test_connect_translates_missing_socket_to_domain_error(monkeypatch):

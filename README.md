@@ -185,9 +185,18 @@ Each `DEVICE` is one allocation in the reservation, written as comma-separated f
 | Field | Effect |
 | --- | --- |
 | `type=TYPE` | Device type: `cuda`, `metal`, or `cpu` |
-| `ram=MB` | Minimum available RAM in MB |
-| `compute=N` | Minimum available compute units |
+| `ram=MB` or `ram=*` | RAM to claim in MB, or the device's full configured RAM |
+| `compute=N` or `compute=*` | Compute units to claim, or the device's full configured compute budget |
 | `name=NAME` | Pin to a physical device by its configured name |
+
+`ram_mb` and `compute_units` are aliases for `ram` and `compute`. Each amount
+is a non-negative integer or `*`; omitted amounts remain zero. A wildcard
+claims the chosen device's configured total for that resource, which may be
+below its physical capacity. The entire amount must be available: a device
+with 24 GB configured and 8 GB free cannot satisfy `ram=*`. Resources are
+independent, so `ram=*,compute=12` claims all configured RAM and 12 compute
+units. A configured zero budget expands to zero. Zero-resource reservations
+can still select a device whose capacity is fully claimed.
 
 ```bash
 # Any CUDA device
@@ -201,6 +210,10 @@ reserve train type=cuda,ram=30720 -- python train.py
 
 # Pin to a physical device
 reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
+
+# Claim all configured RAM and compute on a physical device
+# Quote wildcard specs so the shell passes the asterisks literally.
+reserve train 'name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=*,compute=*' -- python train.py
 
 # Two distinct CUDA devices (distributed job)
 reserve distributed name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram=1024 -- python distributed.py
@@ -260,6 +273,11 @@ with Reservation("infer", DeviceConstraint("cuda", ram_mb=30720)) as r:
     model.to(r.torch_devices()[0])
     ...
 
+# Claim all configured RAM and compute on whichever CUDA device is chosen
+with Reservation("train", DeviceConstraint("cuda", ram_mb="*", compute_units="*")) as r:
+    model.to(r.torch_devices()[0])
+    ...
+
 # Two distinct CUDA devices, released together
 with Reservation("distributed", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb=1024),
                  DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", ram_mb=1024)) as r:
@@ -297,6 +315,8 @@ that capacity before releasing it; Reserved does not free GPU memory itself.
 
 A constraint with `name=` pins one physical device. The solver only checks
 that the capacity fits, and the daemon checks again when it grants.
+Use `ram_mb="*"` and `compute_units="*"` to claim that device's configured
+totals without looking up its budgets. Omitted amounts still default to zero.
 
 ```python
 # Pin directly to a physical device
