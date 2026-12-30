@@ -124,12 +124,27 @@ verification using [INSTALL.md](INSTALL.md).
 The generator names CUDA devices by GPU UUID, exactly as `nvidia-smi -L`
 prints it. The launch/torch helpers use that convention to identify a card
 regardless of driver enumeration order.
-`reserved-generate-config` writes this config for the CUDA cards torch can see,
+`reserved-generate-config` writes a config for the CUDA cards torch can see,
 with each card's memory as `ram_mb` and its multiprocessor count as `compute_units`.
+It also adds a `cpu` device with the OS-reported logical CPU count as
+`compute_units` and 80% of total system RAM as `ram_mb`, rounded down to whole
+MiB. Set `--cpu-ram-fraction` to choose a different share.
+`--gpu-ram-fraction` controls CUDA memory separately and defaults to `1.0`.
+Both fractions must be in `(0, 1]`.
 
 Create `~/.config/reserved` with `mkdir -p ~/.config/reserved` and save the JSON
 as `reserved.json` there (or pass `--config PATH`). Adapt the devices and budgets
 to your hardware. For a CPU-only check, copy [examples/cpu.json](examples/cpu.json).
+To generate a config with 75% of system RAM and 90% of each CUDA card's memory:
+
+```bash
+reserved-generate-config --cpu-ram-fraction 0.75 --gpu-ram-fraction 0.9 > ~/.config/reserved/reserved.json
+```
+
+The generator requires PyTorch to be installed, with CUDA support to detect
+NVIDIA GPUs. If torch sees no CUDA cards, the config contains just the CPU.
+Metal devices still need to be added by hand. CPU detection uses host totals,
+so adjust the generated budgets yourself for container limits or CPU affinity.
 
 **2. Start the daemon:**
 
@@ -173,19 +188,34 @@ Each `DEVICE` is one allocation in the reservation, written as comma-separated f
 | `name=NAME` | Pin to a physical device by its configured name |
 | `KEY=INTEGER` | Claim any configured resource, such as `concurrency=2` |
 | `KEY=STRING` | Match any string metadata, such as `model=rtx-a6000` |
+| `KEY=*` | Claim that resource's full configured capacity |
+
+Each allocation must claim a positive amount of at least one resource.
+Metadata-only or name-only constraints fail on acquisition; omit `DEVICE`
+entirely for a marker reservation that claims no devices. Every supplied field
+must match the selected device. Unknown fields fail instead of being ignored.
+
+A wildcard claims the configured total, so a device with 24 GB configured and
+8 GB free cannot satisfy `ram_mb=*`. Each resource expands independently; a
+zero expansion is valid only when another resource in that allocation is
+positive. Quote wildcard specs so the shell passes `*` literally:
+
+```bash
+reserve train 'type=cuda,ram_mb=*,compute_units=*' -- python train.py
+```
 
 ```bash
 # Any CUDA device
-reserve infer type=cuda -- python infer.py
+reserve infer type=cuda,ram_mb=8192 -- python infer.py
 
 # Apple Silicon (Metal/MPS)
-reserve infer type=metal -- python infer.py
+reserve infer type=metal,ram_mb=8192 -- python infer.py
 
 # Needs 30GB VRAM
 reserve train type=cuda,ram_mb=30720 -- python train.py
 
 # Pin to a physical device
-reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
+reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py
 
 # Two distinct CUDA devices (distributed job)
 reserve distributed name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram_mb=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram_mb=1024 -- python distributed.py
@@ -208,7 +238,7 @@ configs and a PyTorch worker for one or two cards.
 `Reservation.popen()` in the SDK sets the same variables for a worker it
 starts; see [Launch a worker under a reservation](#launch-a-worker-under-a-reservation).
 
-For `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py`, the daemon
+For `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py`, the daemon
 grants that card. The worker sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set
 to `cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782` and `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782`.
 PyTorch uses logical `cuda:0` in that process.
@@ -228,17 +258,22 @@ from reserved.sdk.errors import ReservationError, DaemonNotRunningError, Reserva
 
 ```python
 # Any CUDA device
-with Reservation("infer", DeviceConstraint(type="cuda")) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal (Apple Silicon)
-with Reservation("infer", DeviceConstraint(type="metal")) as r:
+with Reservation("infer", DeviceConstraint(type="metal", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
 # Needs 30GB VRAM
 with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=30720)) as r:
+    model.to(r.torch_devices()[0])
+    ...
+
+# Claim the chosen device's full configured resource budgets
+with Reservation("train", DeviceConstraint(type="cuda", ram_mb="*", compute_units="*")) as r:
     model.to(r.torch_devices()[0])
     ...
 
@@ -473,8 +508,10 @@ with Reservation("call", DeviceConstraint(type="service", model="example", concu
 ```
 
 `DeviceConstraint(*, name=None, **attributes)` interprets strings
-as metadata equality filters and integers as claims. Constraints and their
-metadata/resource maps are immutable. There is no positional type shorthand:
+as metadata equality filters and integers as claims. Resource queries also
+accept `"*"` for the selected device's full configured
+capacity. Wildcards resolve to integers in the client, before submission.
+Constraints and their metadata/resource maps are immutable. There is no positional type shorthand:
 write `DeviceConstraint(type="cuda", ram_mb=8192)`. `type` is an ordinary
 keyword attribute and follows the same value rules as every other key.
 The CLI preserves every attribute key
@@ -484,7 +521,10 @@ For the generated config, write `ram_mb=8192` and `compute_units=25`.
 The daemon receives only
 explicit names and claims; it rechecks current capacity. Omitted claims are
 zero and are omitted from grants; explicit zero claims still require the key
-to exist on the device. Negative claims and malformed wire values are rejected.
+to exist on the device. Each device allocation must include a positive claim;
+empty and all-zero allocations are rejected atomically. A name-only config
+entry is valid catalog metadata but has no capacity to reserve. Negative claims
+and malformed wire values are rejected.
 `DeviceAllocation(name, **resources)` exposes `.name` and an immutable
 `.resources` map, replacing `.ram_mb` and `.compute_units` fields and fixed
 positional resource arguments.

@@ -13,20 +13,28 @@ from typing import TYPE_CHECKING, Callable
 if TYPE_CHECKING:
     from .client import DeviceConstraint, ReservationSpec
 
-from ..core import DeviceAllocation, ReservationRequest, ReserveRequest
+from ..core import DeviceAllocation, ReservationRequest, ReserveRequest, validate_resource_claim
 
 
 DeviceStatusDict = dict  # name, metadata, capacity, available
 
 
-def _matches(device: DeviceStatusDict, constraint: "DeviceConstraint") -> bool:
+def _resolve_allocation(device: DeviceStatusDict, constraint: "DeviceConstraint") -> DeviceAllocation | None:
     if constraint.name is not None and device["name"] != constraint.name:
-        return False
-    return (
-        all(device["metadata"].get(key) == value for key, value in constraint.metadata.items())
-        and all(key in device["available"] and device["available"][key] >= amount
-                for key, amount in constraint.resources.items())
-    )
+        return None
+    if any(device["metadata"].get(key) != value for key, value in constraint.metadata.items()):
+        return None
+    if any(key not in device["capacity"] for key in constraint.resources):
+        return None
+    resources = {key: device["capacity"][key] if amount == "*" else amount
+                 for key, amount in constraint.resources.items()}
+    try:
+        validate_resource_claim(resources)
+    except ValueError:
+        return None
+    if any(device["available"][key] < amount for key, amount in resources.items()):
+        return None
+    return DeviceAllocation(device["name"], **resources)
 
 
 def _consolidate_score(users: list[int], _unstarted: int) -> tuple[int, ...]:
@@ -81,9 +89,18 @@ def _place(
     users = _device_users(devices, snapshot["reservations"])
     variables = [(i, constraint) for i, (_, constraints) in enumerate(reservations)
                  for constraint in constraints]
-    candidates = []
+    candidates: list[dict[int, DeviceAllocation]] = []
     for reservation, constraint in variables:
-        eligible = [i for i, device in enumerate(devices) if _matches(device, constraint)]
+        if all(amount != "*" for amount in constraint.resources.values()):
+            try:
+                validate_resource_claim(constraint.resources)
+            except ValueError as exc:
+                raise ValueError(f"invalid constraint for reservation {reservations[reservation][0]!r}: {exc}") from exc
+        eligible = {}
+        for i, device in enumerate(devices):
+            allocation = _resolve_allocation(device, constraint)
+            if allocation is not None:
+                eligible[i] = allocation
         if not eligible:
             raise ValueError(f"no device satisfies constraint {constraint!r} "
                              f"for reservation {reservations[reservation][0]!r}")
@@ -115,21 +132,21 @@ def _place(
             return
         seen.add(state)
 
-        for device in candidates[position]:
+        for device, allocation in candidates[position].items():
             remaining = available[device]
-            if any(remaining[key] < amount for key, amount in constraint.resources.items()):
+            if any(remaining[key] < amount for key, amount in allocation.resources.items()):
                 continue
             first_device = not footprint
             new_device = device not in footprint
             if new_device:
                 footprint.add(device)
                 users[device] += 1
-            for key, amount in constraint.resources.items():
+            for key, amount in allocation.resources.items():
                 remaining[key] -= amount
             path.append(device)
             search(position + 1, unstarted - int(first_device))
             path.pop()
-            for key, amount in constraint.resources.items():
+            for key, amount in allocation.resources.items():
                 remaining[key] += amount
             if new_device:
                 footprint.remove(device)
@@ -139,11 +156,10 @@ def _place(
     if best is None:
         raise ValueError("no device assignment satisfies all reservations")
 
-    chosen = iter(best)
+    chosen = iter(candidates[position][device] for position, device in enumerate(best))
     return ReserveRequest(tuple(
         ReservationRequest(label, tuple(
-            DeviceAllocation(devices[next(chosen)]["name"], **constraint.resources)
-            for constraint in constraints
+            next(chosen) for _ in constraints
         ))
         for label, constraints in reservations
     ))

@@ -27,7 +27,8 @@ import threading
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal
 
 from reserved import protocol
 from reserved.core import DeviceAllocation, ReserveRequest, split_attributes
@@ -62,10 +63,14 @@ os.register_at_fork(after_in_child=_reset_inherited_lease_lock)
 
 @dataclass(frozen=True, init=False)
 class DeviceConstraint:
-    """Strings match device metadata; integers claim available resources."""
+    """Match metadata or claim counters; '*' claims full configured capacity.
+
+    Each constraint must resolve to a positive claim on at least one resource.
+    A reservation with no constraints is a marker that claims no devices.
+    """
     name: str | None
     metadata: Mapping[str, str]
-    resources: Mapping[str, int]
+    resources: Mapping[str, int | Literal["*"]]
 
     def __init__(
         self, *, name: str | None = None,
@@ -74,9 +79,12 @@ class DeviceConstraint:
         if name is not None and (not isinstance(name, str) or not name):
             raise ValueError("name must be a non-empty string")
         metadata, resources = split_attributes(attributes)
+        wildcards = {key: value for key, value in metadata.items() if value == "*"}
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "metadata", metadata)
-        object.__setattr__(self, "resources", resources)
+        object.__setattr__(self, "metadata", MappingProxyType({
+            key: value for key, value in metadata.items() if key not in wildcards
+        }))
+        object.__setattr__(self, "resources", MappingProxyType({**resources, **wildcards}))
 
 
 # ---------------------------------------------------------------------------
@@ -314,8 +322,8 @@ class Reservation:
 
     Can also be acquired manually:
 
-        r = Reservation("train", DeviceConstraint(type="cuda"))
-        r = r.acquire_single()   # returns self after acquiring
+        r = Reservation("train", DeviceConstraint(type="cuda", ram_mb=8192))
+        (r,) = Request(r).acquire()
         ...
         r.release()
     """

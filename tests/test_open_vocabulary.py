@@ -56,8 +56,13 @@ def test_name_is_the_only_required_attribute_and_has_opaque_identity(record, met
         core.DeviceAllocation(record["name"], **claims),
     )),))
     held, grant = core.grant(ledger, request)
-    assert grant.ok
-    assert core.release(held, grant.reservations[0].reservation_id) == ledger
+    if any(claims.values()):
+        assert grant.ok
+        assert core.release(held, grant.reservations[0].reservation_id) == ledger
+    else:
+        assert not grant.ok
+        assert "must claim positive" in grant.error
+        assert held is ledger
 
 
 def test_type_uses_the_same_value_rules_as_other_attributes_in_sdk_and_cli():
@@ -181,7 +186,8 @@ def test_solver_matches_metadata_and_simulates_custom_claims_without_mutating_st
     solved = solver.solve([("first", [constraint])], status)
     assert solved.reservations[0].allocations == (core.DeviceAllocation("api", concurrency=2),)
     assert status == original
-    for invalid in [DeviceConstraint(model="other"), DeviceConstraint(missing=0)]:
+    for invalid in [DeviceConstraint(model="other", concurrency=1),
+                    DeviceConstraint(missing=0, concurrency=1)]:
         with pytest.raises(ValueError, match="no device"):
             solver.solve([("no-match", [invalid])], status)
     with pytest.raises(ValueError, match="no device"):
@@ -213,11 +219,12 @@ def test_cli_accepts_open_metadata_and_resources():
     assert parse_device_spec('revision="123"').metadata == {"revision": "123"}
 
 
-@pytest.mark.parametrize("claim", [{"concurrency": -1}, {"missing": 1}])
+@pytest.mark.parametrize("claim", [{}, {"concurrency": 0}, {"concurrency": -1}, {"missing": 1}])
 def test_daemon_state_rejects_bad_claim_without_creating_a_lease(claim):
     state = daemon_state.initial_state(core.load_ledger(CONFIG))
     state, _ = daemon_state.step(state, daemon_state.Accepted("connection"))
     wire = protocol.encode({"op": "reserve", "reservations": [{"label": "bad", "allocations": [
+        {"name": "api", "concurrency": 1},
         {"name": "api", **claim},
     ]}]})
     after, effects = daemon_state.step(state, daemon_state.TransportReceived("connection", wire))

@@ -182,6 +182,7 @@ def daemon_process():
             {"name": CUDA5, "type": "cuda", "ram_mb": 1024},
             {"name": "api", "type": "service", "model": "example", "concurrency": 2},
             {"name": "mutex"},
+            {"name": "zero", "slots": 0},
             {"name": "slots-only", "slots": 2},
             {"name": "type-counter", "type": 2},
             {"name": "cuda:custom", "slots": 2},
@@ -275,19 +276,19 @@ def test_sdk_keeps_physical_grant_order_with_reordered_cuda_visibility(daemon_en
     # torch sees physical 5 first, then 2: the SDK resolves by UUID, not by position.
     monkeypatch.setitem(sys.modules, "torch", fake_torch(CUDA5, CUDA2))
     with sdk.Reservation(
-        "direct", sdk.DeviceConstraint(name=CUDA2), sdk.DeviceConstraint(name=CUDA5),
-        sdk.DeviceConstraint(name=CUDA2), socket_path=daemon_env["RESERVED_SOCKET"],
+        "direct", sdk.DeviceConstraint(name=CUDA2, ram_mb=1), sdk.DeviceConstraint(name=CUDA5, ram_mb=1),
+        sdk.DeviceConstraint(name=CUDA2, ram_mb=1), socket_path=daemon_env["RESERVED_SOCKET"],
     ) as lease:
         assert lease.devices == [
-            sdk.DeviceAllocation(CUDA2), sdk.DeviceAllocation(CUDA5),
-            sdk.DeviceAllocation(CUDA2),
+            sdk.DeviceAllocation(CUDA2, ram_mb=1), sdk.DeviceAllocation(CUDA5, ram_mb=1),
+            sdk.DeviceAllocation(CUDA2, ram_mb=1),
         ]
         assert lease.torch_devices() == ["cuda:1", "cuda:0", "cuda:1"]
 
 
 def test_launcher_hands_physical_cuda_2_to_worker_as_logical_cuda_0(daemon_env):
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA2}",
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA2},ram_mb=1",
          "--", sys.executable, "-m", "tests.test_inherited_lease", "single-cuda"],
         env=daemon_env, capture_output=True, text=True, timeout=10,
     )
@@ -302,14 +303,14 @@ def _run_single_cuda_worker():
     assert os.environ["RESERVED_DEVICES"] == CUDA2
     assert os.environ["CUDA_VISIBLE_DEVICES"] == UUID2
     with sdk.adopt_inherited_lease() as lease:
-        assert lease.devices == [sdk.DeviceAllocation(CUDA2)]
+        assert lease.devices == [sdk.DeviceAllocation(CUDA2, ram_mb=1)]
         assert lease.torch_devices() == ["cuda:0"]
 
 
 def test_launcher_keeps_repeated_allocations_in_physical_grant_order(daemon_env):
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA5}",
-         f"name={CUDA2}", f"name={CUDA5}", "--", sys.executable, "-m",
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA5},ram_mb=1",
+         f"name={CUDA2},ram_mb=1", f"name={CUDA5},ram_mb=1", "--", sys.executable, "-m",
          "tests.test_inherited_lease", "repeated-cuda"],
         env=daemon_env, capture_output=True, text=True, timeout=10,
     )
@@ -324,8 +325,8 @@ def _run_repeated_cuda_worker():
     assert os.environ["CUDA_VISIBLE_DEVICES"] == f"{UUID5},{UUID2}"
     with sdk.adopt_inherited_lease() as lease:
         assert lease.devices == [
-            sdk.DeviceAllocation(CUDA5), sdk.DeviceAllocation(CUDA2),
-            sdk.DeviceAllocation(CUDA5),
+            sdk.DeviceAllocation(CUDA5, ram_mb=1), sdk.DeviceAllocation(CUDA2, ram_mb=1),
+            sdk.DeviceAllocation(CUDA5, ram_mb=1),
         ]
         assert lease.torch_devices() == ["cuda:0", "cuda:1", "cuda:0"]
 
@@ -531,7 +532,7 @@ with sdk.adopt_inherited_lease() as lease:
 
 
 @pytest.mark.parametrize("name, claims", [
-    ("mutex", {}), ("slots-only", {"slots": 1}), ("type-counter", {"type": 1}),
+    ("slots-only", {"slots": 1}), ("type-counter", {"type": 1}),
 ])
 @pytest.mark.parametrize("entrypoint", ["sdk", "cli"])
 def test_untyped_devices_work_through_acquisition_launch_and_adoption(
@@ -561,6 +562,107 @@ with sdk.adopt_inherited_lease() as lease:
         assert result.returncode == 0, result.stderr
         stdout = result.stdout
     assert json.loads(stdout) == [{"name": name, "resources": claims}]
+    _wait_for_no_reservations(socket_path)
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "request", "cli"])
+@pytest.mark.parametrize("name, claims", [
+    ("mutex", {}), ("slots-only", {"slots": 0}), ("zero", {"slots": "*"}),
+    ("slots-only", {"slots": 1, "typo": 1}),
+])
+def test_unsatisfied_or_empty_claims_create_no_lease_and_do_not_launch(
+    daemon_env, entrypoint, name, claims,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    constraint = sdk.DeviceConstraint(name=name, **claims)
+    if entrypoint == "cli":
+        spec = ",".join([f"name={name}", *(f"{key}={value}" for key, value in claims.items())])
+        result = subprocess.run(
+            [sys.executable, "-m", "reserved.bin.reserve", "bad", spec, "--socket", socket_path,
+             "--", sys.executable, "-c", "print('worker started')"],
+            env=daemon_env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "no device" in result.stderr or "must claim positive" in result.stderr
+    else:
+        bad = sdk.Reservation("bad", constraint, socket_path=socket_path)
+        good = sdk.Reservation("good", sdk.DeviceConstraint(name="api", concurrency=1))
+        with pytest.raises(sdk.ReservationError, match="no device|must claim positive"):
+            if entrypoint == "sdk":
+                with bad:
+                    pytest.fail("invalid constraint was granted")
+            else:
+                sdk.Request(good, bad, socket_path=socket_path).acquire()
+        assert bad.reservation_id is None and bad.devices == []
+        assert good.reservation_id is None and good.devices == []
+    assert client._query_status(socket_path) == before
+
+
+@pytest.mark.parametrize("claims", [{}, {"slots": 0}])
+def test_raw_empty_device_claim_rejects_atomic_request_without_fds(daemon_env, claims):
+    from reserved.core import DeviceAllocation, ReservationRequest, ReserveRequest
+
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    request = ReserveRequest((
+        ReservationRequest("valid", (DeviceAllocation("api", concurrency=1),)),
+        ReservationRequest("invalid", (DeviceAllocation("slots-only", **claims),)),
+    ))
+    response, fds = client._send_reserve(socket_path, request, 2)
+    assert not response["ok"]
+    assert "must claim positive" in response["error"]
+    assert fds == []
+    assert client._query_status(socket_path) == before
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "cli"])
+def test_wildcard_claim_is_numeric_in_grant_and_inherited_worker(daemon_env, entrypoint):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    worker = """
+import json
+from reserved import sdk
+with sdk.adopt_inherited_lease() as lease:
+    lease.check()
+    print(json.dumps([{'name': a.name, **a.resources} for a in lease.devices]))
+"""
+    if entrypoint == "sdk":
+        with sdk.Reservation("full", sdk.DeviceConstraint(name="slots-only", slots="*"),
+                             socket_path=socket_path) as lease:
+            assert lease.devices == [sdk.DeviceAllocation("slots-only", slots=2)]
+            child = lease.popen([sys.executable, "-c", worker], env=daemon_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout, stderr = child.communicate(timeout=10)
+            assert child.returncode == 0, stderr
+    else:
+        result = subprocess.run(
+            [sys.executable, "-m", "reserved.bin.reserve", "full", "name=slots-only,slots=*",
+             "--socket", socket_path, "--", sys.executable, "-c", worker],
+            env=daemon_env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        stdout = result.stdout
+    assert json.loads(stdout) == [{"name": "slots-only", "slots": 2}]
+    _wait_for_no_reservations(socket_path)
+    device = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == "slots-only")
+    assert device["available"] == device["capacity"] == {"slots": 2}
+
+
+def test_daemon_rechecks_full_configured_wildcard_after_snapshot_goes_stale(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    snapshot = client._query_status(socket_path)
+    stale = sdk.ConsolidateSolver().solve([
+        ("full", [sdk.DeviceConstraint(name="slots-only", slots="*")]),
+    ], snapshot)
+    with sdk.Reservation("part", sdk.DeviceConstraint(name="slots-only", slots=1),
+                         socket_path=socket_path) as lease:
+        before = client._query_status(socket_path)
+        response, fds = client._send_reserve(socket_path, stale, 1)
+        assert not response["ok"] and "slots" in response["error"]
+        assert fds == []
+        assert client._query_status(socket_path) == before
+        lease.check()
     _wait_for_no_reservations(socket_path)
 
 

@@ -207,7 +207,7 @@ runs from another virtual environment, follow
 ### CUDA device indices
 
 The CLI sets `CUDA_VISIBLE_DEVICES` to the granted GPU UUIDs. A worker
-launched with `reserve model-worker name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python -m model_worker`
+launched with `reserve model-worker name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python -m model_worker`
 sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set to that name and
 `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782`.
 

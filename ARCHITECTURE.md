@@ -27,6 +27,10 @@ allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192  com
 
 No wildcards. No type matching. The daemon checks whether the named device has sufficient capacity and subtracts if so.
 
+Each allocation must claim a positive amount of at least one declared resource.
+Empty or all-zero allocations reject the entire request without changing the
+ledger or creating leases. A reservation with no allocations remains valid.
+
 ### Constraint language (SDK and CLI)
 
 Users typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM:
@@ -37,6 +41,12 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
 ```
 
 Every field narrows the choice: `name` pins one device, string attributes (including `type`) match metadata, and integer attributes claim available resource capacity. The flat config is normalized into immutable metadata and capacity maps. Booleans, fractions, null, nested values, negative counters, and duplicate names are rejected. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
+
+The query value `"*"` claims the resource's full configured capacity, independently
+for each candidate and resource key. The full amount must still be available.
+Wildcards resolve before search; search accumulates the resulting integer
+claims across the request. Candidates with no positive resolved claim are
+ineligible. Missing metadata or resource keys never satisfy a constraint.
 
 ### Constraint solvers
 
@@ -145,7 +155,7 @@ The SDK accepts `DeviceConstraint(*, name=None, **attributes)`.
 Strings are equality filters; integers are resource claims. Only `name` is
 reserved for pinning identity; the SDK and CLI give `type` no special treatment.
 The former positional `DeviceConstraint("cuda")` shorthand is removed; use
-`DeviceConstraint(type="cuda")`. Only explicit
+`DeviceConstraint(type="cuda", ram_mb=8192)`. Only explicit
 names and claims cross the wire. Neither solver names or ranks a resource.
 Consolidate minimizes the union of device identities across existing and
 incoming reservations. Spread first minimizes the sum of per-reservation
@@ -248,7 +258,7 @@ solver, ledger, protocol, and SDK grant metadata. A CUDA name is
 specific board regardless of the driver's enumeration order, and
 `CUDA_VISIBLE_DEVICES` accepts it directly. This is an optional SDK hardware
 adapter convention, not a daemon config requirement. For example,
-`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py`
+`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py`
 claims that card. The CLI exports the name in `RESERVED_DEVICE` and
 `RESERVED_DEVICES`, passes the granted allocations in
 `RESERVED_GRANTED_ALLOCATIONS` for SDK adoption, and sets
@@ -304,6 +314,8 @@ Generic acquisition and inherited lease adoption do not interpret names.
 `grant()` checks declared resource keys and their current availability in one
 generic loop; release restores only the claimed keys. Neither operation names
 a resource. Unknown keys, including explicit zero claims, are rejected.
+`validate_resource_claim()` establishes the shared positive-claim rule for
+resolved solver allocations and `grant()`. It does not give any key meaning.
 
 `grant()` does a two-pass atomic check-and-subtract. If any allocation fails, the original ledger is returned unchanged.
 

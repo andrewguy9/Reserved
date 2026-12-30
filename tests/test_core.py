@@ -202,20 +202,19 @@ class TestGrantSuccess:
         ledger = make_ledger()
         ids = set()
         for i in range(20):
-            req = simple_request(f"job-{i}", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0)
+            req = simple_request(f"job-{i}", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=1)
             _, result = grant(ledger, req)
             ids.add(result.reservations[0].reservation_id)
         # Very unlikely to collide for 20 calls.
         assert len(ids) >= 18
 
-    def test_grant_with_zero_resources(self):
-        """Granting 0 MB / 0 compute is valid."""
+    def test_marker_reservation_needs_no_devices(self):
         ledger = make_ledger()
-        req = simple_request("marker", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0, compute_units=0)
+        req = ReserveRequest((ReservationRequest("marker", ()),))
         new_ledger, result = grant(ledger, req)
         assert result.ok
-        avail_map = {da.device.name: da for da in new_ledger.availability}
-        assert avail_map["cuda:GPU-00000000-0000-0000-0000-000000000000"].available["ram_mb"] == 24576  # unchanged
+        assert result.reservations[0].allocations == ()
+        assert new_ledger.availability == ledger.availability
 
     def test_multiple_grants_accumulate(self):
         ledger = make_ledger()
@@ -235,7 +234,7 @@ class TestGrantSuccess:
     def test_created_at_is_recent(self):
         before = time.time()
         ledger = make_ledger()
-        req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=0)
+        req = simple_request("train", "cuda:GPU-00000000-0000-0000-0000-000000000000", ram_mb=1)
         _, result = grant(ledger, req)
         after = time.time()
         ts = result.reservations[0].created_at

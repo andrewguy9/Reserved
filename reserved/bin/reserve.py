@@ -43,14 +43,19 @@ Options:
 DEVICE format: comma-separated key=value pairs. Each DEVICE is a constraint
 the solver resolves to one allocation; name= pins a specific device.
     KEY=INTEGER      Claim any configured resource
+    KEY=*            Claim the resource's full configured capacity
     KEY=STRING       Match any configured string metadata
     name=NAME        Pin to a physical device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
 
+Each DEVICE must resolve to a positive resource claim. Omit DEVICE to claim no
+devices. Every supplied attribute must match. Quote wildcard specs for the shell.
+
 Examples:
     reserve calls type=service,concurrency=1 -- python client.py
-    reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
-    reserve dist name=cuda:GPU-...80 name=cuda:GPU-...81 -- python dist.py
+    reserve calls 'type=service,concurrency=*' -- python client.py
+    reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py
+    reserve dist name=cuda:GPU-...80,ram_mb=1024 name=cuda:GPU-...81,ram_mb=1024 -- python dist.py
 """
 
 

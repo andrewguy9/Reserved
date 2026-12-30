@@ -1,8 +1,9 @@
 # Open vocabulary experiment
 
 Implemented on `codex/open-device-vocabulary` in
-`/private/tmp/reserved-open-vocabulary`, based on `7f8148f`. The original
-checkout and its uncommitted changes are preserved.
+`/private/tmp/reserved-open-vocabulary`, originally based on `7f8148f`.
+The PR targets `main`, reconciled with `2b953fe`; see the integration section
+below. The original checkout and its uncommitted changes are preserved.
 
 ## Result
 
@@ -12,6 +13,9 @@ non-negative integers are resources.
 The daemon can account for `concurrency`, `tokens`, or any other resource
 without adding fields to the implementation. Metadata such as `model` is now
 preserved and matched by clients.
+Each device allocation needs at least one positive resource claim. The config
+can contain devices with no counters, but those entries have no capacity to
+reserve. Query wildcards claim full configured counters and resolve in clients.
 
 ```json
 {"devices":[{"name":"api","type":"service","model":"example","concurrency":2}]}
@@ -34,16 +38,16 @@ shared directly in status because its maps are immutable, eliminating the
 separate `DeviceStatus` model and field-by-field projection. Constraints and
 allocations expose maps instead of one Python attribute per resource.
 
-Against the base commit, `grant()` went from 69 to 62 lines, `release()` from
-36 to 35, and `status()` from 23 to 12. The core is now 301 lines versus 320
-at the base: generic validation adds code, while CUDA address parsing has moved
+Against `main` at `2b953fe`, `grant()` goes from 76 to 67 lines, `release()` from
+36 to 35, and `status()` from 23 to 12. The core is 313 lines versus 336.
+Generic validation adds code, while CUDA address parsing has moved
 to the SDK's hardware helpers. The experiment makes
 accounting less repetitive and extension cheaper; it does not demonstrate a
 smaller overall implementation. The CLI also grows because it now parses and
 validates arbitrary attributes rather than silently ignoring them.
 
 Resource-name conventions now live in the config generator's hardware
-detection. Neither the CLI parser nor the solvers names a resource. Consolidate
+detection. Neither the CLI parser nor the solvers name a resource. Consolidate
 minimizes devices across existing and incoming reservations; Spread keeps
 incoming reservation footprints small, then minimizes pairs sharing devices
 across the machine snapshot. Both consider complete feasible
@@ -65,14 +69,17 @@ still require exponential work. No constraint-variable language is added.
 - `DeviceConstraint(*, name=None, **attributes)` matches string
   metadata and claims integer resources. Constraints are immutable and expose
   `.metadata` and `.resources` maps, replacing individual resource attributes.
-  The positional type shorthand is removed: use `DeviceConstraint(type="cuda")`.
+  The positional type shorthand is removed: use `DeviceConstraint(type="cuda", ram_mb=8192)`.
+  The query value `"*"` is reserved for a full configured resource claim.
 - `DeviceAllocation(name, **resources)` keeps keyword counter construction and
   exposes `.resources`. Fixed positional resource arguments and `.ram_mb` /
   `.compute_units` field access are removed in this experimental branch.
 - Requests and grants stay flat: `name` plus explicit claims. Omitted claims
   are zero, without synthesized zero-valued keys in grants. Explicit zero
   claims still require a resource declared by the device. No numeric coercion
-  is performed on the wire; metadata cannot be claimed as capacity.
+  is performed on the wire; metadata cannot be claimed as capacity. Every
+  allocation needs a positive claim; empty and all-zero allocations reject the
+  entire request without leases. Marker reservations have no allocations.
 - Status devices are `{name, metadata, capacity, available}`. Separate maps
   avoid collisions with attributes called `available`, `capacity`, or
   `metadata`. Human and HTTP status use declared keys instead of fixed units.
@@ -290,6 +297,9 @@ was run.
 
 ## Name-only device contract
 
+This section records the pre-integration stage. Main's positive-claim rule
+supersedes its name-only acquisition results, while retaining name-only configs.
+
 A final attribute audit found `type` was still required at config load and
 privileged in the SDK and CLI. CUDA-shaped names were also being validated
 during config load, generic acquisition, and adoption. The user specified that
@@ -343,3 +353,67 @@ schema is not the current implementation. The root legacy example now loads
 as generic ledger data, while still requiring UUID names for actual CUDA
 launch/torch use. Earlier verification gaps for real GPUs, Linux services,
 ancillary truncation, and large search workloads remain recorded above.
+
+## Integration with current main
+
+The user chose to target `main` and reconcile its newer behavior. This branch
+merges `2b953fe` and preserves the following contracts without introducing
+resource names into generic code:
+
+- Query `"*"` claims a counter's full configured capacity, not its remaining
+  capacity. Expansion happens separately for each candidate and resource key.
+  Only explicit non-negative integer claims reach the daemon.
+- Each device allocation must claim a positive amount of at least one
+  resource. Empty and all-zero allocations reject the entire request without
+  accounting changes or leases. Zero wildcard candidates are skipped unless
+  another counter in the allocation is positive. Empty marker reservations
+  remain valid. This supersedes the earlier zero-claim acquisition behavior
+  recorded in the historical stages above.
+- Every supplied metadata filter and resource key must be satisfied. A typo
+  cannot be ignored alongside otherwise valid numeric or wildcard claims.
+- The CPU config generator and its tests match `main` unchanged: CPU budgets
+  use logical core counts and a default 80% of host RAM. Separate CPU/GPU RAM
+  fraction options are retained, and the current docs describe them.
+
+No RAM/compute aliases return. `ram`, `ram_mb`, `compute`, and `compute_units`
+remain distinct opaque keys outside the generator's naming conventions and
+examples. A unique non-empty `name` is still the only required config
+attribute. A catalog entry with no counters is valid but has no reservable
+capacity. `type` remains optional, follows the same string/integer categories,
+and is not a positional SDK argument.
+
+Final integration checklist and evidence:
+
+- [x] Review the newer main changes and reconcile the core, SDK, CLI, solver,
+  documentation, and tests. Confirm the generator and its tests have no diff
+  against `origin/main`.
+- [x] Focused accounting, state, solver, vocabulary, wildcard, CLI, SDK, and
+  generator tests: **406 passed**. Command: `.venv/bin/python -m pytest
+  tests/test_core.py tests/test_daemon_state.py tests/test_solvers.py
+  tests/test_open_vocabulary.py tests/test_resource_wildcards.py
+  tests/test_reserve_cli.py tests/test_sdk_client.py tests/test_generate_config.py
+  -q --tb=short`.
+- [x] Real socket/subprocess lease checks: **55 passed in 53.17s** with
+  `.venv/bin/python -m pytest tests/test_inherited_lease.py -q --tb=short`.
+  Wildcard grants and inherited workers receive concrete numeric claims;
+  invalid SDK, Request, CLI, and direct protocol allocations create no leases;
+  a stale full-capacity plan fails without changing an existing lease.
+- [x] Restore main's positive-claim state-machine regressions and run the
+  final project check in the development environment:
+  `PATH="$PWD/.venv/bin:$PATH" make check`: **531 passed in 66.51s**.
+  Log: `/private/tmp/reserved-open-vocabulary-main-final-check.log`.
+  This includes atomic rejection, independent release, inherited/duplicated
+  lease lifetime, process exit/crash cleanup, restart invalidation, machine-wide
+  sequential placement, and 90 exhaustive small placement comparisons.
+- [x] Load all six root/example JSON configs; validate 16 Markdown JSON
+  documents and relative link paths; inspect the final diff and whitespace.
+  Resource-name matches in the generic SDK and CLI are documentation examples.
+- [x] Confirm the remote `main` still points to `2b953fe` before publication;
+  inspect the original checkout and preserve its uncommitted changes.
+
+The remaining limitations are unchanged: exact recursive placement can take
+exponential work; real CUDA hardware and Linux service-manager behavior are
+unverified here; the pre-existing ancillary truncation cleanup gap remains
+documented above. CUDA mapping tests use fake torch views in real parent/child
+processes. This experiment adds no constraint-variable language, queuing,
+enforcement, persistence, or multi-machine behavior.

@@ -55,6 +55,13 @@ def split_attributes(values: Mapping[str, str | int]) -> tuple[Mapping[str, str]
     return metadata_map(metadata), resource_map(resources)
 
 
+def validate_resource_claim(resources: Mapping[str, int]) -> None:
+    """Require valid counters and at least one positive claim per allocation."""
+    resource_map(resources)
+    if not any(amount > 0 for amount in resources.values()):
+        raise ValueError("device allocation must claim positive resources")
+
+
 @dataclass(frozen=True)
 class Device:
     name: str
@@ -207,6 +214,11 @@ def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]
         for allocation in res_req.allocations:
             if allocation.name not in idx:
                 return _fail(f"unknown device: {allocation.name!r}")
+            try:
+                validate_resource_claim(allocation.resources)
+            except ValueError as exc:
+                return _fail(f"invalid allocation on {allocation.name!r} "
+                             f"for reservation {res_req.label!r}: {exc}")
             i = idx[allocation.name]
             da = avail[i]
             available = dict(da.available)

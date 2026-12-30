@@ -243,9 +243,9 @@ def test_solver_preserves_order_labels_claims_and_inputs(solver):
 
 @pytest.mark.parametrize("solver", SOLVERS)
 @pytest.mark.parametrize("constraint", [
-    DeviceConstraint(name="missing"), DeviceConstraint(type="missing"),
-    DeviceConstraint(name="a", model="other"), DeviceConstraint(slots=11),
-    DeviceConstraint(unknown=0),
+    DeviceConstraint(name="missing", slots=1), DeviceConstraint(type="missing", slots=1),
+    DeviceConstraint(name="a", model="other", slots=1), DeviceConstraint(slots=11),
+    DeviceConstraint(unknown=0, slots=1),
 ])
 def test_no_eligible_device_is_rejected(solver, constraint):
     with pytest.raises(ValueError, match="no device"):
@@ -277,13 +277,14 @@ def test_all_counters_must_fit_independently(solver):
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
-def test_zero_claims_still_select_devices(solver):
-    request = solver.solve([
-        ("first", [DeviceConstraint(slots=0)]),
-        ("second", [DeviceConstraint(slots=0)]),
-    ], snapshot([device("a", 0), device("b", 0)]))
-    expected = [["a"], ["a"]] if isinstance(solver, ConsolidateSolver) else [["a"], ["b"]]
-    assert names(request) == expected
+@pytest.mark.parametrize("constraint", [DeviceConstraint(), DeviceConstraint(slots=0),
+                                       DeviceConstraint(name="a"), DeviceConstraint(type="worker")])
+def test_each_constraint_requires_a_positive_resource_claim(solver, constraint):
+    with pytest.raises(ValueError, match="must claim positive"):
+        solver.solve([
+            ("first", [DeviceConstraint(slots=1)]),
+            ("invalid", [constraint]),
+        ], snapshot([device("a", 2, type="worker")]))
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
@@ -324,7 +325,7 @@ def test_policy_matches_exhaustive_small_placements(solver, budgets, existing, g
     claims = [amount for group in groups for amount in group]
     feasible = []
     for assignment in product(range(len(budgets)), repeat=len(claims)):
-        if any(sum(amount for amount, target in zip(claims, assignment) if target == d) > budget
+        if any(amount <= 0 for amount in claims) or any(sum(amount for amount, target in zip(claims, assignment) if target == d) > budget
                for d, budget in enumerate(budgets)):
             continue
         footprints = [set(targets) for targets in existing]
@@ -343,7 +344,7 @@ def test_policy_matches_exhaustive_small_placements(solver, budgets, existing, g
     devices = [device(str(i), budget) for i, budget in enumerate(budgets)]
     status = snapshot(devices, [active(*(str(target) for target in targets)) for targets in existing])
     if not feasible:
-        with pytest.raises(ValueError, match="no device"):
+        with pytest.raises(ValueError, match="no device|must claim positive"):
             solver.solve(specs, status)
     else:
         expected = min(feasible)[1]

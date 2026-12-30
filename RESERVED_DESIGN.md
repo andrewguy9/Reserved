@@ -10,7 +10,7 @@
 4. **Daemon** — a lightweight process that holds the resource ledger in memory, grants/rejects reservation requests, and releases them when connections close. State is lost on restart.
 5. **Optional status API** — an HTTP endpoint and `reserve-status` CLI for operators to inspect current device capacity and active reservations.
 6. **Convenience wrapper** — a `reserve` command that wraps any non-reservation-aware program, acquiring a reservation and exec'ing the target command under it.
-7. **Config generator** — `reserved-generate-config` writes the hardware config from what torch detects, so CUDA cards are named by GPU UUID without hand-editing.
+7. **Config generator** — `reserved-generate-config` writes CUDA capacity from torch and CPU capacity from the OS, so CUDA cards are named by GPU UUID and the CPU has a configurable system RAM budget.
 
 ---
 
@@ -42,7 +42,16 @@ Optionally serves an HTTP endpoint for monitoring (`--http PORT`).
 reserve train type=cuda,ram_mb=30720 -- python train.py
 ```
 
-**`reserved-generate-config`** — detects the hardware torch can see and prints a `reserved.json` for it. CUDA cards are named by GPU UUID with their memory and multiprocessor count filled in.
+**`reserved-generate-config`** — prints a `reserved.json` containing the CUDA
+cards torch can see and one `cpu` device. CUDA cards are named by GPU UUID with
+their memory and multiprocessor count filled in. The CPU uses the OS-reported
+logical CPU count for compute units and 80% of total system RAM, rounded down
+to whole MiB. `--cpu-ram-fraction 0.75` selects 75% of system RAM;
+`--gpu-ram-fraction` separately scales CUDA memory and defaults to `1.0`.
+Both accept fractions in `(0, 1]`. These are host capacities; container limits
+and CPU affinity need manual budget adjustments. PyTorch must be installed,
+with CUDA support for NVIDIA detection. With no visible CUDA cards the
+generator emits just the CPU; Metal devices still need to be added by hand.
 
 **`reserve-status`** — prints the current state of all devices and active reservations. Accepts `--json` for scripting.
 
@@ -94,7 +103,7 @@ Common device fields are:
 - `name` — unique physical identifier, returned in grants and set as `RESERVED_DEVICE`
 - `type` — device type metadata, such as `cuda`, `metal`, `cpu`, or `service`
 - `ram_mb` — total reservable RAM. For CUDA devices this is VRAM; for Metal this is unified memory; for CPU this is system RAM. Multiple reservations can share a device as long as combined usage fits.
-- `compute_units` — optional opaque budget. No physical unit is implied; the meaning is a convention between the operator and callers. The generator fills in the GPU's streaming multiprocessor count.
+- `compute_units` — optional opaque budget. The meaning is a convention between the operator and callers. The generator uses streaming multiprocessor counts for CUDA and logical core counts for CPU.
 
 These are conventions, not a closed vocabulary. Keep the flat JSON shape:
 `name` is the only required attribute: a unique non-empty string identity.
@@ -150,6 +159,11 @@ This record, `DeviceAllocation`, is the only device record in the system. The cl
 
 No wildcards. No type matching. The daemon does not search or infer — it checks whether the named device has sufficient available capacity and subtracts if so. This keeps the daemon simple, correct, and easy to test.
 
+Each device allocation must claim a positive amount of at least one declared
+resource, with all amounts nonnegative integers. Naming a device with an empty
+or all-zero claim rejects the entire request without changing accounting or
+creating leases. A reservation with no allocations remains valid.
+
 ### Constraint Language (SDK and CLI)
 
 Users and applications typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM. The constraint language expresses this:
@@ -161,6 +175,17 @@ constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192   # 
 ```
 
 A constraint pins an optional `name`, matches arbitrary string metadata (including `type`), and claims arbitrary non-negative integer resources. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
+
+The query value `"*"` requests a resource's full configured capacity, rather than
+its remaining capacity. The solver expands it per candidate and resource key,
+checks availability, and accumulates numeric claims across the whole request.
+A configured zero expands to zero; candidates without any positive resolved
+claim are skipped. A zero wildcard can be combined with another positive
+resource. Wildcards never cross the daemon protocol boundary.
+
+Every supplied field must be satisfied: a missing metadata or resource key is
+an error in placement, including alongside valid wildcard or integer claims.
+No resource aliases are defined; `ram` and `ram_mb` identify distinct keys.
 
 ### Constraint Solvers
 
@@ -253,15 +278,16 @@ The SDK and CLI accept device constraints, which a solver resolves to allocation
 | compute_units | Device must have at least this many available compute units |
 | Any string attribute | Metadata must equal the supplied value |
 | Any integer attribute | Claim that much of the named resource |
+| Any resource attribute set to `*` | Claim its full configured capacity |
 
 **Constraint-based (SDK resolves before submitting):**
 
 ```
 # Single reservation, one allocation: any CUDA device
-reservation(constraint(type=cuda))
+reservation(constraint(type=cuda, ram_mb=8192))
 
 # Single reservation, two allocations: distributed job, released together
-reservation(constraint(type=cuda), constraint(type=cuda))
+reservation(constraint(type=cuda, ram_mb=8192), constraint(type=cuda, ram_mb=8192))
 
 # Multiple reservations: stable diffusion, freed independently
 request(
@@ -462,7 +488,7 @@ No resources are changed. No fds are sent.
 
 All allocations across all reservations are checked atomically. The daemon does no constraint solving — every allocation names a specific device.
 
-1. For each allocation, check that the named device exists, declares every claimed resource key, and has sufficient current capacity for each claim. A missing claim is zero; an explicit zero still requires a declared resource. Validate values as non-negative integers, excluding booleans, with no numeric coercion.
+1. For each allocation, check that the named device exists, declares every claimed resource key, and has sufficient current capacity for each claim. A missing claim is zero; an explicit zero still requires a declared resource. Validate values as non-negative integers, excluding booleans, with no numeric coercion, and require at least one positive claim per allocation.
 2. If any allocation cannot be satisfied: respond `ok: false`, no resources are changed.
 3. If all allocations are satisfied: subtract capacity from each named device, record all reservations, respond with the same allocations.
 4. Hold each reservation's resources until its lease socketpair fd is closed.
@@ -554,7 +580,7 @@ with Reservation("worker", DeviceConstraint(type="cuda", ram_mb=16384)) as r:
 To start a worker that holds a copy of the reservation from Python:
 
 ```python
-with Reservation("worker", DeviceConstraint(type="cuda")) as r:
+with Reservation("worker", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     worker = r.popen(["/path/to/worker-env/bin/python", "-m", "worker"])
     worker.wait()
     # the parent still holds its copy; the lease ends when the block exits
@@ -587,8 +613,9 @@ Arguments:
                     Shown in reserve-status output and daemon logs.
   DEVICE            Constraint for one allocation. Comma-separated fields:
                     type=TYPE, name=NAME, ram_mb=MB, compute_units=N, or any KEY=INTEGER / KEY=STRING.
-                    All fields optional. Repeat for multiple allocations. Omit entirely for
-                    no device constraint.
+                    Any resource accepts * for full configured capacity.
+                    At least one resource must resolve positive per allocation.
+                    Repeat DEVICE for multiple allocations; omit it to claim no devices.
 
 Options:
   --solver NAME     Constraint solver to use: consolidate (default) or spread.
@@ -602,19 +629,19 @@ All allocations belong to the single reservation and are granted atomically — 
 reserve train -- python infer.py
 
 # Any CUDA device
-reserve infer type=cuda -- python infer.py
+reserve infer type=cuda,ram_mb=8192 -- python infer.py
 
 # Metal device (Apple Silicon)
-reserve infer type=metal -- python infer.py
+reserve infer type=metal,ram_mb=8192 -- python infer.py
 
 # Needs 30GB VRAM (rules out 3090s)
 reserve train type=cuda,ram_mb=30720 -- python train.py
 
 # Pin to a specific device by name
-reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
+reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py
 
 # Two CUDA allocations (distributed job)
-reserve distributed type=cuda type=cuda -- python distributed.py
+reserve distributed type=cuda,ram_mb=8192 type=cuda,ram_mb=8192 -- python distributed.py
 
 # One CUDA allocation with 40 compute units + one CPU allocation
 reserve pipeline type=cuda,compute_units=40 type=cpu,ram_mb=32768 -- python pipeline.py
@@ -666,12 +693,12 @@ from reserved.sdk import Request, Reservation, DeviceConstraint, ReservationErro
 
 ```python
 # Any CUDA device
-with Reservation("infer", DeviceConstraint(type="cuda")) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal device (Apple Silicon)
-with Reservation("infer", DeviceConstraint(type="metal")) as r:
+with Reservation("infer", DeviceConstraint(type="metal", ram_mb=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
@@ -681,7 +708,7 @@ with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=30720)) as r:
     ...
 
 # Two CUDA allocations in one reservation — may share a device; released together
-with Reservation("distributed", DeviceConstraint(type="cuda"), DeviceConstraint(type="cuda")) as r:
+with Reservation("distributed", DeviceConstraint(type="cuda", ram_mb=8192), DeviceConstraint(type="cuda", ram_mb=8192)) as r:
     devices = r.torch_devices()   # one process-local torch.device per allocation, in constraint order
     run_distributed(devices)
 ```
@@ -753,8 +780,11 @@ Label is required and positional. Every other positional argument is a `DeviceCo
 
 Every constraint field is optional. Omitted attributes do not filter or claim;
 `name` pins one device. String attributes match metadata exactly; integer
-attributes claim resources. `type` is an ordinary keyword attribute, so write
-`DeviceConstraint(type="cuda")`; the positional shorthand is removed. Explicit
+attributes claim resources. The string `"*"` is reserved for full-capacity
+resource queries. Each constraint must resolve to a positive resource claim;
+acquisition raises `ReservationError` otherwise. Use a reservation with no
+constraints for a marker. `type` is an ordinary keyword attribute, so write
+`DeviceConstraint(type="cuda", ram_mb=8192)`; the positional shorthand is removed. Explicit
 null values are invalid, like null values on any other attribute. The allocation exposes `.resources["ram_mb"]`
 in place of fixed `.ram_mb` and `.compute_units` fields. Omitted claims are
 not synthesized into the request or grant. `DeviceAllocation(name,
@@ -920,7 +950,7 @@ reserved/
   bin/
     reserve.py          # CLI: constraint solver + exec wrapper
     reserve_status.py   # CLI: status query
-    generate_config.py  # CLI: config from the hardware torch detects
+    generate_config.py  # CLI: CUDA config from torch, CPU config from the OS
 ```
 
 ### Functional Core (`core.py`)
