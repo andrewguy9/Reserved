@@ -49,11 +49,13 @@ the solver resolves to one allocation; name= pins a specific device.
                      CUDA names are cuda:GPU-<uuid> as printed by nvidia-smi -L.
     Other fields are retained but cannot be satisfied by the built-in solvers.
 
+Each DEVICE must resolve to positive RAM or compute; omitted resource fields are zero.
+
 Examples:
     reserve train type=cuda,ram=8192 -- python train.py
     reserve train 'type=cuda,ram=*,compute=*' -- python train.py
-    reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python infer.py
-    reserve dist name=cuda:GPU-...80 name=cuda:GPU-...81 -- python dist.py
+    reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py
+    reserve dist name=cuda:GPU-...80,ram=1024 name=cuda:GPU-...81,ram=1024 -- python dist.py
 """
 
 

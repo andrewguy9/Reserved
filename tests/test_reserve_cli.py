@@ -127,6 +127,18 @@ def test_build_reserve_request_without_constraints_is_valid_marker_reservation()
     )
 
 
+@pytest.mark.parametrize("spec", ["type=cuda", "name=cpu", "type=cuda,ram=0,compute=0"])
+def test_main_reports_empty_device_claim_without_launching(spec, monkeypatch, capsys):
+    monkeypatch.setattr("reserved.bin.reserve._query_status", lambda _: {"devices": STATUS_DEVICES})
+    with pytest.raises(SystemExit) as error:
+        main(["job", spec, "--", "unused-worker"])
+    assert error.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "must claim positive ram_mb or compute_units" in stderr
+    assert "job" in stderr
+    assert "Traceback" not in stderr
+
+
 def test_build_reserve_request_delegates_constraints_to_solver():
     class RecordingSolver:
         def __init__(self):
