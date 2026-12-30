@@ -22,7 +22,7 @@
 The daemon speaks only in explicit terms. Every allocation names a physical device and states exactly how much capacity to claim:
 
 ```
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192  compute_units=50
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  compute_units=50
 ```
 
 No wildcards. No type matching. The daemon checks whether the named device has sufficient capacity and subtracts if so.
@@ -31,13 +31,16 @@ Each allocation must claim a positive amount of at least one declared resource.
 Empty or all-zero allocations reject the entire request without changing the
 ledger or creating leases. A reservation with no allocations remains valid.
 
+The generator uses `ram` in MiB for CPU and GPU memory capacity. This is a naming
+convention; the core, SDK, CLI, and protocol use resource keys exactly as configured.
+
 ### Constraint language (SDK and CLI)
 
 Users typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM:
 
 ```
-constraint: type=cuda  ram_mb=8192
-constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram_mb=8192
+constraint: type=cuda  ram=8192
+constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  ram=8192
 ```
 
 Every field narrows the choice: `name` pins one device, string attributes (including `type`) match metadata, and integer attributes claim available resource capacity. The flat config is normalized into immutable metadata and capacity maps. Booleans, fractions, null, nested values, negative counters, and duplicate names are rejected. A **constraint solver** resolves constraints against current device status and produces an explicit request before submitting to the daemon. The SDK and CLI accept only constraints; a pinned device is a constraint with a `name`.
@@ -95,11 +98,11 @@ Line-delimited JSON over a Unix domain socket. Each message is one JSON object t
   "reservations": [
     {
       "label": "checkpoint",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 8192, "compute_units": 50 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }]
     },
     {
       "label": "lora",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 2048, "compute_units": 0 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }]
     }
   ]
 }
@@ -114,12 +117,12 @@ Line-delimited JSON over a Unix domain socket. Each message is one JSON object t
     {
       "reservation_id": "a3f9c2",
       "label": "checkpoint",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 8192, "compute_units": 50 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }]
     },
     {
       "reservation_id": "b7e1d4",
       "label": "lora",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 2048, "compute_units": 0 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }]
     }
   ]
 }
@@ -155,7 +158,7 @@ The SDK accepts `DeviceConstraint(*, name=None, **attributes)`.
 Strings are equality filters; integers are resource claims. Only `name` is
 reserved for pinning identity; the SDK and CLI give `type` no special treatment.
 The former positional `DeviceConstraint("cuda")` shorthand is removed; use
-`DeviceConstraint(type="cuda", ram_mb=8192)`. Only explicit
+`DeviceConstraint(type="cuda", ram=8192)`. Only explicit
 names and claims cross the wire. Neither solver names or ranks a resource.
 Consolidate minimizes the union of device identities across existing and
 incoming reservations. Spread first minimizes the sum of per-reservation
@@ -224,7 +227,7 @@ The lease fd is a normal file descriptor. Standard POSIX semantics apply.
 sets this up, sets environment variables, and replaces itself with CMD:
 
 ```bash
-reserve worker type=cuda,ram_mb=8192 -- /path/to/model-env/bin/python worker.py
+reserve worker type=cuda,ram=8192 -- /path/to/model-env/bin/python worker.py
 ```
 
 CMD inherits the fd and holds the lease while the fd remains open. A Python
@@ -258,7 +261,7 @@ solver, ledger, protocol, and SDK grant metadata. A CUDA name is
 specific board regardless of the driver's enumeration order, and
 `CUDA_VISIBLE_DEVICES` accepts it directly. This is an optional SDK hardware
 adapter convention, not a daemon config requirement. For example,
-`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py`
+`reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py`
 claims that card. The CLI exports the name in `RESERVED_DEVICE` and
 `RESERVED_DEVICES`, passes the granted allocations in
 `RESERVED_GRANTED_ALLOCATIONS` for SDK adoption, and sets

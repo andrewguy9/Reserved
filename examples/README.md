@@ -37,7 +37,7 @@ reserved-generate-config > /tmp/reserved-cuda.json
 
 `reserved-generate-config` detects NVIDIA GPUs through torch and reads each card's GPU UUID, total memory, and
 streaming multiprocessor count from torch's device properties. It names the
-devices `cuda:GPU-<uuid>`, sets `ram_mb` to the card's memory in MiB, and sets
+devices `cuda:GPU-<uuid>`, sets `ram` to the card's memory in MiB, and sets
 `compute_units` to its multiprocessor count (84 on an RTX A6000). A UUID names
 one specific card, so no device-ordering setting is needed. Pass
 `--gpu-ram-fraction 0.9` to commit only part of each card's memory; budgets are
@@ -46,7 +46,7 @@ to participating workloads. Use the generated names in the `reserve` commands
 below.
 
 The generator also adds a `cpu` device with logical cores as `compute_units`
-and 80% of total system RAM as `ram_mb`. Pass `--cpu-ram-fraction 0.75` to use
+and 80% of total system RAM as `ram`. Pass `--cpu-ram-fraction 0.75` to use
 75% of system RAM instead; this does not change CUDA memory budgets.
 
 In the first terminal, start a demo daemon. Use [cuda.json](cuda.json) for one
@@ -72,7 +72,7 @@ budget. The worker adopts the lease and runs a small tensor operation on the
 granted GPU as logical `cuda:0`.
 
 ```bash
-reserve cuda-demo type=cuda,ram_mb=1024 -- python examples/cuda_job.py
+reserve cuda-demo type=cuda,ram=1024 -- python examples/cuda_job.py
 ```
 
 ### Two distinct cards
@@ -83,7 +83,7 @@ Two `type=cuda` constraints can share a card under the default solver. Naming th
 guarantees distinct grants.
 
 ```bash
-reserve cuda-dual-demo name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram_mb=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram_mb=1024 -- python examples/cuda_job.py
+reserve cuda-dual-demo name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram=1024 -- python examples/cuda_job.py
 ```
 
 The worker prints one physical-to-logical mapping per grant. For example, if

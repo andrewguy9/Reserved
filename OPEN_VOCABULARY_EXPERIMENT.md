@@ -15,7 +15,9 @@ without adding fields to the implementation. Metadata such as `model` is now
 preserved and matched by clients.
 Each device allocation needs at least one positive resource claim. The config
 can contain devices with no counters, but those entries have no capacity to
-reserve. Query wildcards claim full configured counters and resolve in clients.
+reserve. Query wildcards claim full configured counters and resolve in clients. The config
+generator and current examples use `ram` in MiB; older configs can keep their
+existing resource names when callers use the same names.
 
 ```json
 {"devices":[{"name":"api","type":"service","model":"example","concurrency":2}]}
@@ -69,7 +71,7 @@ still require exponential work. No constraint-variable language is added.
 - `DeviceConstraint(*, name=None, **attributes)` matches string
   metadata and claims integer resources. Constraints are immutable and expose
   `.metadata` and `.resources` maps, replacing individual resource attributes.
-  The positional type shorthand is removed: use `DeviceConstraint(type="cuda", ram_mb=8192)`.
+  The positional type shorthand is removed: use `DeviceConstraint(type="cuda", ram=8192)`.
   The query value `"*"` is reserved for a full configured resource claim.
 - `DeviceAllocation(name, **resources)` keeps keyword counter construction and
   exposes `.resources`. Fixed positional resource arguments and `.ram_mb` /
@@ -85,8 +87,8 @@ still require exponential work. No constraint-variable language is added.
   `metadata`. Human and HTTP status use declared keys instead of fixed units.
 - The CLI preserves all attribute keys verbatim, with uniform value validation.
   Values parse as JSON scalars when possible and otherwise strings.
-  Use the exact keys from config: `ram_mb=8192` for the generated config;
-  `ram=8192` means a separate resource named `ram`, if configured.
+  Use the exact keys from config: `ram=8192` for the generated config;
+  `ram_mb=8192` means a separate resource named `ram_mb`, if configured.
   Numeric-looking metadata needs
   JSON quotes preserved through the shell, for example `revision='"123"'`.
   Duplicate fields and invalid counter values are usage errors.
@@ -159,6 +161,9 @@ Development environment: Python 3.14, installed with
 execution outside the filesystem sandbox). No type-checker or linter was run.
 
 ## CLI alias removal review
+
+The review stages below record the conventions at the time. The final `ram`
+generator convention is documented in the follow-up section at the end.
 
 - [x] Removed resource-name translation and key-specific numeric validation
   from `reserved/bin/reserve.py`. Parsing uses one generic attribute loop.
@@ -356,6 +361,8 @@ ancillary truncation, and large search workloads remain recorded above.
 
 ## Integration with current main
 
+This records the merge before the generator naming follow-up below.
+
 The user chose to target `main` and reconcile its newer behavior. This branch
 merges `2b953fe` and preserves the following contracts without introducing
 resource names into generic code:
@@ -417,3 +424,35 @@ unverified here; the pre-existing ancillary truncation cleanup gap remains
 documented above. CUDA mapping tests use fake torch views in real parent/child
 processes. This experiment adds no constraint-variable language, queuing,
 enforcement, persistence, or multi-machine behavior.
+
+## RAM naming convention follow-up
+
+The user prefers `ram` over `ram_mb`. The CPU and CUDA config generator now
+emits `ram`, with values still in MiB and the same rounding, detection, and
+independent RAM fraction options. Current configs, runnable examples, SDK/CLI
+help examples, and user documentation use that convention.
+
+The resource vocabulary remains open. Configs with `ram_mb` remain valid when
+callers request that key; there is no translation between `ram` and `ram_mb`.
+The core, protocol, solvers, and SDK/CLI parsing and accounting are unchanged.
+Older tests retain arbitrary resource names, including `ram_mb`, to exercise
+that contract. Prior review stages above describe their original conventions.
+
+Working checklist and evidence:
+
+- [x] Review generator, tests, README, architecture, and design. Bound the
+  change to generated key names and matching examples; retain memory units,
+  budgets, resource semantics, and all reservation guarantees.
+- [x] Update existing generator expectations. Focused generator, vocabulary,
+  wildcard, and CLI checks: **154 passed** with `.venv/bin/python -m pytest
+  tests/test_generate_config.py tests/test_open_vocabulary.py
+  tests/test_resource_wildcards.py tests/test_reserve_cli.py -q --tb=short`.
+- [x] Run `examples/cpu_job.py`, `examples/launch_worker.py`, and CLI
+  `type=cpu,ram=256` against an isolated real daemon using `examples/cpu.json`.
+  Each succeeds; status shows `ram=768/1024` while held and restores
+  `ram=1024/1024` after the last lease closes.
+- [x] Final `PATH="$PWD/.venv/bin:$PATH" make check`: **531 passed in 67.32s**.
+  Log: `/private/tmp/reserved-ram-convention-check.log`.
+- [x] Load all six example configs; validate 16 Markdown JSON documents and
+  relative links; inspect the final diff and whitespace. Preserve original
+  checkout changes. Remaining platform/hardware verification gaps are unchanged.

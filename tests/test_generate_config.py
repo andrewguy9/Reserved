@@ -10,7 +10,7 @@ from tests.cuda_support import cuda_name, fake_torch
 
 CARD0 = "cuda:GPU-d0a59d46-9b93-1c68-c829-ef47cc823ecd"
 CARD1 = "cuda:GPU-8999ca79-2402-c426-afbf-0d64aee6aa2c"
-CPU = {"name": "cpu", "type": "cpu", "ram_mb": 52428, "compute_units": 12}
+CPU = {"name": "cpu", "type": "cpu", "ram": 52428, "compute_units": 12}
 
 
 @pytest.fixture(autouse=True)
@@ -23,8 +23,8 @@ def system_capacity(monkeypatch):
 def test_devices_carry_uuid_memory_and_multiprocessor_count():
     torch = fake_torch(CARD0, CARD1, total_memory_mib=49140, multi_processor_count=84)
     assert generate_config.devices_from_torch(torch) == [
-        {"name": CARD0, "type": "cuda", "ram_mb": 49140, "compute_units": 84},
-        {"name": CARD1, "type": "cuda", "ram_mb": 49140, "compute_units": 84},
+        {"name": CARD0, "type": "cuda", "ram": 49140, "compute_units": 84},
+        {"name": CARD1, "type": "cuda", "ram": 49140, "compute_units": 84},
     ]
 
 
@@ -33,12 +33,12 @@ def test_memory_is_reported_in_whole_mib():
     properties = torch.cuda.get_device_properties(0)
     properties.total_memory = 2 * generate_config.MIB + 1  # a stray byte must not round up
     torch.cuda.get_device_properties = lambda index: properties
-    assert generate_config.devices_from_torch(torch)[0]["ram_mb"] == 2
+    assert generate_config.devices_from_torch(torch)[0]["ram"] == 2
 
 
 def test_ram_fraction_scales_each_budget_down():
     devices = generate_config.devices_from_torch(fake_torch(CARD0, CARD1), ram_fraction=0.5)
-    assert [d["ram_mb"] for d in devices] == [24570, 24570]
+    assert [d["ram"] for d in devices] == [24570, 24570]
     assert [d["compute_units"] for d in devices] == [84, 84]  # compute is not scaled
 
 
@@ -48,19 +48,19 @@ def test_ram_fraction_outside_unit_interval_is_rejected(fraction):
         generate_config.devices_from_torch(fake_torch(CARD0), ram_fraction=fraction)
 
 
-@pytest.mark.parametrize("fraction, expected_ram_mb", [(0.8, 52428), (0.5, 32768), (1.0, 65536)])
-def test_cpu_budget_uses_logical_cores_and_fraction_of_total_ram(fraction, expected_ram_mb):
-    assert generate_config.device_from_system(fraction) == {**CPU, "ram_mb": expected_ram_mb}
+@pytest.mark.parametrize("fraction, expected_ram", [(0.8, 52428), (0.5, 32768), (1.0, 65536)])
+def test_cpu_budget_uses_logical_cores_and_fraction_of_total_ram(fraction, expected_ram):
+    assert generate_config.device_from_system(fraction) == {**CPU, "ram": expected_ram}
 
 
-@pytest.mark.parametrize("total_bytes, fraction, expected_ram_mb", [
+@pytest.mark.parametrize("total_bytes, fraction, expected_ram", [
     (3 * generate_config.MIB + 1, 0.5, 1),
     (15 * generate_config.MIB // 4, 0.8, 3),
 ])
-def test_cpu_memory_is_scaled_before_rounding_down(monkeypatch, total_bytes, fraction, expected_ram_mb):
+def test_cpu_memory_is_scaled_before_rounding_down(monkeypatch, total_bytes, fraction, expected_ram):
     values = {"SC_PHYS_PAGES": 1, "SC_PAGE_SIZE": total_bytes}
     monkeypatch.setattr(generate_config.os, "sysconf", values.__getitem__)
-    assert generate_config.device_from_system(fraction)["ram_mb"] == expected_ram_mb
+    assert generate_config.device_from_system(fraction)["ram"] == expected_ram
 
 
 @pytest.mark.parametrize("fraction", [0, -0.1, 1.5, float("nan"), float("inf")])
@@ -118,8 +118,8 @@ def test_main_writes_the_config_for_the_cards_torch_sees(monkeypatch, capsys):
 
     out = capsys.readouterr().out
     assert json.loads(out)["devices"] == [
-        {"name": CARD0, "type": "cuda", "ram_mb": 24570, "compute_units": 84},
-        {"name": CARD1, "type": "cuda", "ram_mb": 24570, "compute_units": 84},
+        {"name": CARD0, "type": "cuda", "ram": 24570, "compute_units": 84},
+        {"name": CARD1, "type": "cuda", "ram": 24570, "compute_units": 84},
         CPU,
     ]
 
@@ -128,8 +128,8 @@ def test_main_cpu_fraction_is_independent_of_gpu_fraction(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "torch", fake_torch(CARD0))
     generate_config.main(["--cpu-ram-fraction", "0.5"])
     assert json.loads(capsys.readouterr().out)["devices"] == [
-        {"name": CARD0, "type": "cuda", "ram_mb": 49140, "compute_units": 84},
-        {**CPU, "ram_mb": 32768},
+        {"name": CARD0, "type": "cuda", "ram": 49140, "compute_units": 84},
+        {**CPU, "ram": 32768},
     ]
 
 
@@ -137,8 +137,8 @@ def test_main_accepts_both_cpu_and_gpu_ram_fractions(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "torch", fake_torch(CARD0))
     generate_config.main(["--cpu-ram-fraction", "0.75", "--gpu-ram-fraction", "0.5"])
     assert json.loads(capsys.readouterr().out)["devices"] == [
-        {"name": CARD0, "type": "cuda", "ram_mb": 24570, "compute_units": 84},
-        {**CPU, "ram_mb": 49152},
+        {"name": CARD0, "type": "cuda", "ram": 24570, "compute_units": 84},
+        {**CPU, "ram": 49152},
     ]
 
 

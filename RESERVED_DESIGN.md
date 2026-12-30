@@ -39,7 +39,7 @@ Optionally serves an HTTP endpoint for monitoring (`--http PORT`).
 **`reserve`** — requests a reservation and execs a command under it. Sets `CUDA_VISIBLE_DEVICES` and other env vars before handing off to the command. The reservation is released when the command exits.
 
 ```bash
-reserve train type=cuda,ram_mb=30720 -- python train.py
+reserve train type=cuda,ram=30720 -- python train.py
 ```
 
 **`reserved-generate-config`** — prints a `reserved.json` containing the CUDA
@@ -59,13 +59,13 @@ generator emits just the CPU; Metal devices still need to be added by hand.
 reserve-status
 
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: compute_units=100/100  ram_mb=24576/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: compute_units=50/100  ram_mb=16384/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram_mb=49152/49152
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: compute_units=100/100  ram=24576/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: compute_units=50/100  ram=16384/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram=49152/49152
 
 Reservations:
   a3f9c2  label=train  age=2m14s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  compute_units=50  ram_mb=8192
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  compute_units=50  ram=8192
 ```
 
 ### SDKs
@@ -75,7 +75,7 @@ Reservations:
 ```python
 from reserved.sdk import Reservation, DeviceConstraint
 
-with Reservation("train", DeviceConstraint(type="cuda", ram_mb=16384)) as r:
+with Reservation("train", DeviceConstraint(type="cuda", ram=16384)) as r:
     model.to(r.torch_devices()[0])
     run_training()
 ```
@@ -89,11 +89,11 @@ Defines the set of physical devices on this machine. The daemon loads this at st
 ```json
 {
   "devices": [
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda",  "ram_mb": 24576, "compute_units": 82 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda",  "ram_mb": 24576, "compute_units": 82 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "type": "cuda",  "ram_mb": 49152, "compute_units": 84 },
-    { "name": "metal:0", "type": "metal", "ram_mb": 36864, "compute_units": 100 },
-    { "name": "cpu", "type": "cpu", "ram_mb": 65536 }
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda",  "ram": 24576, "compute_units": 82 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda",  "ram": 24576, "compute_units": 82 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "type": "cuda",  "ram": 49152, "compute_units": 84 },
+    { "name": "metal:0", "type": "metal", "ram": 36864, "compute_units": 100 },
+    { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
 ```
@@ -102,7 +102,7 @@ Common device fields are:
 
 - `name` — unique physical identifier, returned in grants and set as `RESERVED_DEVICE`
 - `type` — device type metadata, such as `cuda`, `metal`, `cpu`, or `service`
-- `ram_mb` — total reservable RAM. For CUDA devices this is VRAM; for Metal this is unified memory; for CPU this is system RAM. Multiple reservations can share a device as long as combined usage fits.
+- `ram` — total reservable RAM in MiB. For CUDA devices this is VRAM; for Metal this is unified memory; for CPU this is system RAM. Multiple reservations can share a device as long as combined usage fits.
 - `compute_units` — optional opaque budget. The meaning is a convention between the operator and callers. The generator uses streaming multiprocessor counts for CUDA and logical core counts for CPU.
 
 These are conventions, not a closed vocabulary. Keep the flat JSON shape:
@@ -134,8 +134,8 @@ A macOS config for an Apple Silicon machine:
 ```json
 {
   "devices": [
-    { "name": "metal:0", "type": "metal", "ram_mb": 36864, "compute_units": 100 },
-    { "name": "cpu", "type": "cpu", "ram_mb": 65536 }
+    { "name": "metal:0", "type": "metal", "ram": 36864, "compute_units": 100 },
+    { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
 ```
@@ -151,8 +151,8 @@ A macOS config for an Apple Silicon machine:
 The daemon speaks only in explicit terms. Every allocation in a reserve request names a specific device and states exactly how much capacity to claim:
 
 ```
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192  compute_units=50
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram_mb=4096  compute_units=25
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  compute_units=50
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram=4096  compute_units=25
 ```
 
 This record, `DeviceAllocation`, is the only device record in the system. The client requests it, the daemon grants it back unchanged, the ledger holds it, and status reports it.
@@ -169,9 +169,9 @@ creating leases. A reservation with no allocations remains valid.
 Users and applications typically don't know or care which physical device they get — they just need a CUDA device with enough VRAM. The constraint language expresses this:
 
 ```
-constraint: type=cuda  ram_mb=8192
+constraint: type=cuda  ram=8192
 constraint: type=cuda  compute_units=40
-constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=8192   # a name pins one physical device
+constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192   # a name pins one physical device
 ```
 
 A constraint pins an optional `name`, matches arbitrary string metadata (including `type`), and claims arbitrary non-negative integer resources. Every field given narrows the choice. The constraint language is resolved by a **constraint solver** before the request is submitted to the daemon. The solver reads the current status, finds devices satisfying the constraints, and produces an explicit request. The SDK and CLI accept only constraints; pinning a device is a constraint with a `name`.
@@ -262,7 +262,7 @@ The daemon only accepts explicit allocations. Every allocation names a specific 
 | Field | Description |
 | --- | --- |
 | name | Required. Physical device name (e.g. `cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780`, `metal:0`, `cpu`) |
-| ram_mb | Amount of RAM to claim on this device |
+| ram | Amount of RAM to claim on this device |
 | compute_units | Number of compute units to claim on this device |
 | Any resource key | Non-negative integer amount; must be declared by the device |
 
@@ -274,7 +274,7 @@ The SDK and CLI accept device constraints, which a solver resolves to allocation
 | --- | --- |
 | type | Device must be this type (`cuda`, `metal`, or `cpu`) |
 | name | Device must be this physical device |
-| ram_mb | Device must have at least this much available RAM |
+| ram | Device must have at least this much available RAM |
 | compute_units | Device must have at least this many available compute units |
 | Any string attribute | Metadata must equal the supplied value |
 | Any integer attribute | Claim that much of the named resource |
@@ -284,24 +284,24 @@ The SDK and CLI accept device constraints, which a solver resolves to allocation
 
 ```
 # Single reservation, one allocation: any CUDA device
-reservation(constraint(type=cuda, ram_mb=8192))
+reservation(constraint(type=cuda, ram=8192))
 
 # Single reservation, two allocations: distributed job, released together
-reservation(constraint(type=cuda, ram_mb=8192), constraint(type=cuda, ram_mb=8192))
+reservation(constraint(type=cuda, ram=8192), constraint(type=cuda, ram=8192))
 
 # Multiple reservations: stable diffusion, freed independently
 request(
-  reservation("checkpoint", constraint(type=cuda, ram_mb=8192)),
-  reservation("lora",       constraint(type=cuda, ram_mb=2048)),
+  reservation("checkpoint", constraint(type=cuda, ram=8192)),
+  reservation("lora",       constraint(type=cuda, ram=2048)),
 )
 
 # Multiple reservations: TTS actors, freed one by one
 request(
-  reservation("actor-1", constraint(type=cuda, ram_mb=4096)),
-  reservation("actor-2", constraint(type=cuda, ram_mb=4096)),
-  reservation("actor-3", constraint(type=cuda, ram_mb=4096)),
-  reservation("actor-4", constraint(type=cuda, ram_mb=4096)),
-  reservation("actor-5", constraint(type=cuda, ram_mb=4096)),
+  reservation("actor-1", constraint(type=cuda, ram=4096)),
+  reservation("actor-2", constraint(type=cuda, ram=4096)),
+  reservation("actor-3", constraint(type=cuda, ram=4096)),
+  reservation("actor-4", constraint(type=cuda, ram=4096)),
+  reservation("actor-5", constraint(type=cuda, ram=4096)),
 )
 ```
 
@@ -310,17 +310,17 @@ request(
 ```
 # Orchestrator consolidates onto one card for co-location
 request(
-  reservation("checkpoint", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram_mb=8192)),
-  reservation("lora",       constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram_mb=2048)),
+  reservation("checkpoint", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram=8192)),
+  reservation("lora",       constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram=2048)),
 )
 
 # Orchestrator spreads actors across two cards for throughput
 request(
-  reservation("actor-1", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram_mb=4096)),
-  reservation("actor-2", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram_mb=4096)),
-  reservation("actor-3", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram_mb=4096)),
-  reservation("actor-4", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram_mb=4096)),
-  reservation("actor-5", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram_mb=4096)),
+  reservation("actor-1", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram=4096)),
+  reservation("actor-2", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780, ram=4096)),
+  reservation("actor-3", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram=4096)),
+  reservation("actor-4", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram=4096)),
+  reservation("actor-5", constraint(name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781, ram=4096)),
 )
 ```
 
@@ -391,13 +391,13 @@ A single request contains one or more reservations. Each reservation has a label
     {
       "label": "checkpoint",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 8192, "compute_units": 50 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }
       ]
     },
     {
       "label": "lora",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
       ]
     }
   ]
@@ -418,14 +418,14 @@ The response contains one entry per reservation, each with its own `reservation_
       "reservation_id": "a3f9c2",
       "label": "checkpoint",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 8192, "compute_units": 50 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }
       ]
     },
     {
       "reservation_id": "b7e1d4",
       "label": "lora",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
       ]
     }
   ]
@@ -459,8 +459,8 @@ No resources are changed. No fds are sent.
     {
       "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780",
       "metadata": {"type": "cuda"},
-      "capacity": {"ram_mb": 24576, "compute_units": 100},
-      "available": {"ram_mb": 16384, "compute_units": 50}
+      "capacity": {"ram": 24576, "compute_units": 100},
+      "available": {"ram": 16384, "compute_units": 50}
     }
   ],
   "reservations": [
@@ -469,7 +469,7 @@ No resources are changed. No fds are sent.
       "label": "checkpoint",
       "created_at": 1748000000.0,
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 8192, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 0 }
       ]
     },
     {
@@ -477,7 +477,7 @@ No resources are changed. No fds are sent.
       "label": "lora",
       "created_at": 1748000000.0,
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram_mb": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
       ]
     }
   ]
@@ -566,7 +566,7 @@ Any program can pass its reservation to a child process it execs by ensuring the
 The Python SDK's `Reservation` context manager keeps the socket open for the lifetime of the `with` block. If the process forks inside the block, both parent and child hold the reservation. If the process calls `release()` or exits the `with` block in the parent, the child still holds a copy of the fd and the reservation remains live until the child closes it.
 
 ```python
-with Reservation("worker", DeviceConstraint(type="cuda", ram_mb=16384)) as r:
+with Reservation("worker", DeviceConstraint(type="cuda", ram=16384)) as r:
     pid = os.fork()
     if pid == 0:
         # child: still holds the reservation via inherited fd
@@ -580,7 +580,7 @@ with Reservation("worker", DeviceConstraint(type="cuda", ram_mb=16384)) as r:
 To start a worker that holds a copy of the reservation from Python:
 
 ```python
-with Reservation("worker", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
+with Reservation("worker", DeviceConstraint(type="cuda", ram=8192)) as r:
     worker = r.popen(["/path/to/worker-env/bin/python", "-m", "worker"])
     worker.wait()
     # the parent still holds its copy; the lease ends when the block exits
@@ -612,7 +612,7 @@ Arguments:
   LABEL             Required. Human-readable name for this reservation (e.g. "train", "infer").
                     Shown in reserve-status output and daemon logs.
   DEVICE            Constraint for one allocation. Comma-separated fields:
-                    type=TYPE, name=NAME, ram_mb=MB, compute_units=N, or any KEY=INTEGER / KEY=STRING.
+                    type=TYPE, name=NAME, ram=MB, compute_units=N, or any KEY=INTEGER / KEY=STRING.
                     Any resource accepts * for full configured capacity.
                     At least one resource must resolve positive per allocation.
                     Repeat DEVICE for multiple allocations; omit it to claim no devices.
@@ -629,22 +629,22 @@ All allocations belong to the single reservation and are granted atomically — 
 reserve train -- python infer.py
 
 # Any CUDA device
-reserve infer type=cuda,ram_mb=8192 -- python infer.py
+reserve infer type=cuda,ram=8192 -- python infer.py
 
 # Metal device (Apple Silicon)
-reserve infer type=metal,ram_mb=8192 -- python infer.py
+reserve infer type=metal,ram=8192 -- python infer.py
 
 # Needs 30GB VRAM (rules out 3090s)
-reserve train type=cuda,ram_mb=30720 -- python train.py
+reserve train type=cuda,ram=30720 -- python train.py
 
 # Pin to a specific device by name
-reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=8192 -- python infer.py
+reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py
 
 # Two CUDA allocations (distributed job)
-reserve distributed type=cuda,ram_mb=8192 type=cuda,ram_mb=8192 -- python distributed.py
+reserve distributed type=cuda,ram=8192 type=cuda,ram=8192 -- python distributed.py
 
 # One CUDA allocation with 40 compute units + one CPU allocation
-reserve pipeline type=cuda,compute_units=40 type=cpu,ram_mb=32768 -- python pipeline.py
+reserve pipeline type=cuda,compute_units=40 type=cpu,ram=32768 -- python pipeline.py
 ```
 
 **What it does:**
@@ -693,22 +693,22 @@ from reserved.sdk import Request, Reservation, DeviceConstraint, ReservationErro
 
 ```python
 # Any CUDA device
-with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal device (Apple Silicon)
-with Reservation("infer", DeviceConstraint(type="metal", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(type="metal", ram=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
 # Needs 30GB VRAM
-with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=30720)) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram=30720)) as r:
     model.to(r.torch_devices()[0])
     ...
 
 # Two CUDA allocations in one reservation — may share a device; released together
-with Reservation("distributed", DeviceConstraint(type="cuda", ram_mb=8192), DeviceConstraint(type="cuda", ram_mb=8192)) as r:
+with Reservation("distributed", DeviceConstraint(type="cuda", ram=8192), DeviceConstraint(type="cuda", ram=8192)) as r:
     devices = r.torch_devices()   # one process-local torch.device per allocation, in constraint order
     run_distributed(devices)
 ```
@@ -720,8 +720,8 @@ with Reservation("distributed", DeviceConstraint(type="cuda", ram_mb=8192), Devi
 ```python
 # Stable diffusion: checkpoint held for the session, LoRA freed after each inference
 req = Request(
-    Reservation("checkpoint", DeviceConstraint(type="cuda", ram_mb=8192)),
-    Reservation("lora",       DeviceConstraint(type="cuda", ram_mb=2048)),
+    Reservation("checkpoint", DeviceConstraint(type="cuda", ram=8192)),
+    Reservation("lora",       DeviceConstraint(type="cuda", ram=2048)),
 )
 checkpoint, lora = req.acquire()
 
@@ -737,7 +737,7 @@ with checkpoint:
 
 # TTS pipeline: 5 actors acquired atomically, freed one by one as each finishes
 actors = Request(*[
-    Reservation(f"actor-{i}", DeviceConstraint(type="cuda", ram_mb=4096))
+    Reservation(f"actor-{i}", DeviceConstraint(type="cuda", ram=4096))
     for i in range(5)
 ]).acquire()
 
@@ -753,21 +753,21 @@ Every argument to `Reservation` is a `DeviceConstraint`. The SDK runs a solver a
 
 ```python
 # Solver picks the device
-with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram=8192)) as r:
     ...
 
 # Explicit solver choice
-with Reservation("infer", DeviceConstraint(type="cuda", ram_mb=8192), solver=SpreadSolver()) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram=8192), solver=SpreadSolver()) as r:
     ...
 
 # Orchestrator pins a card
-with Reservation("infer", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram=8192)) as r:
     ...
 
 # Orchestrator controls packing across reservations
 req = Request(
-    Reservation("checkpoint", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb=8192)),
-    Reservation("lora",       DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb=2048)),
+    Reservation("checkpoint", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram=8192)),
+    Reservation("lora",       DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram=2048)),
 )
 checkpoint, lora = req.acquire()
 ```
@@ -784,8 +784,8 @@ attributes claim resources. The string `"*"` is reserved for full-capacity
 resource queries. Each constraint must resolve to a positive resource claim;
 acquisition raises `ReservationError` otherwise. Use a reservation with no
 constraints for a marker. `type` is an ordinary keyword attribute, so write
-`DeviceConstraint(type="cuda", ram_mb=8192)`; the positional shorthand is removed. Explicit
-null values are invalid, like null values on any other attribute. The allocation exposes `.resources["ram_mb"]`
+`DeviceConstraint(type="cuda", ram=8192)`; the positional shorthand is removed. Explicit
+null values are invalid, like null values on any other attribute. The allocation exposes `.resources["ram"]`
 in place of fixed `.ram_mb` and `.compute_units` fields. Omitted claims are
 not synthesized into the request or grant. `DeviceAllocation(name,
 **resources)` takes named counters, with no fixed positional resource arguments.
@@ -851,22 +851,22 @@ Default output is human-readable text:
 
 ```
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available:  compute_units=100/100  ram_mb=8192/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available:  compute_units=100/100  ram_mb=4096/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram_mb=49152/49152
-  cpu  type=cpu  available: ram_mb=65536/65536
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available:  compute_units=100/100  ram=8192/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available:  compute_units=100/100  ram=4096/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram=49152/49152
+  cpu  type=cpu  available: ram=65536/65536
 
 Reservations:
   a3f9c2  label=actor-1  age=3m12s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=4096
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=4096
   b7e1d4  label=actor-2  age=3m12s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=4096
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=4096
   c2a8f1  label=actor-3  age=3m12s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram_mb=4096
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=4096
   d9b3e7  label=actor-4  age=3m12s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram_mb=4096
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram=4096
   e4f6c9  label=actor-5  age=3m12s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram_mb=4096
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram=4096
 ```
 
 Three actors are packed onto the first card, two onto the second. As each actor finishes its lines, its reservation is freed and that VRAM returns to the pool — the other actors are unaffected.
@@ -993,12 +993,12 @@ This design means the core is fully testable as plain function calls — no daem
 
 ```python
 # example test
-ledger = load_ledger({"devices": [{"name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram_mb": 24576, ...}]})
+ledger = load_ledger({"devices": [{"name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram": 24576, ...}]})
 ledger2, result = grant(ledger, request)
 assert result.ok
-assert ledger2.availability[0].available["ram_mb"] == 24576 - 8192
+assert ledger2.availability[0].available["ram"] == 24576 - 8192
 # original ledger is unchanged
-assert ledger.availability[0].available["ram_mb"] == 24576
+assert ledger.availability[0].available["ram"] == 24576
 ```
 
 ### State Layer (`daemon_state.py`) and IO Shell (`daemon.py`)

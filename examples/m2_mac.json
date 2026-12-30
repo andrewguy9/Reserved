@@ -3,13 +3,13 @@
     {
       "name": "metal:0",
       "type": "metal",
-      "ram_mb": 65536,
+      "ram": 65536,
       "compute_units": 100
     },
     {
       "name": "cpu",
       "type": "cpu",
-      "ram_mb": 65536
+      "ram": 65536
     }
   ]
 }

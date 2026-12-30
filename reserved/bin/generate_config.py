@@ -33,11 +33,11 @@ Options:
 
 Detects NVIDIA GPUs through torch's device properties: each card's GPU UUID,
 total memory, and streaming multiprocessor count. Device names are
-cuda:GPU-<uuid>, ram_mb is the card's memory in MiB, and compute_units is its
+cuda:GPU-<uuid>, ram is the card's memory in MiB, and compute_units is its
 multiprocessor count. Run it with no CUDA_VISIBLE_DEVICES so every card is
 listed. PyTorch must be importable (with CUDA support to detect NVIDIA GPUs).
 Also adds one cpu device with the OS-reported logical CPU count as
-compute_units and the configured fraction of total system RAM as ram_mb,
+compute_units and the configured fraction of total system RAM as ram,
 rounded down to whole MiB. The default leaves 20% outside the CPU reservation
 budget for the OS and other applications. Metal devices are not detected yet;
 add them to the generated file by hand.
@@ -61,7 +61,7 @@ def devices_from_torch(torch_module: Any, ram_fraction: float = 1.0) -> list[dic
         devices.append({
             "name": f"cuda:{torch_cuda_uuid(properties)}",
             "type": "cuda",
-            "ram_mb": int(properties.total_memory // MIB * ram_fraction),
+            "ram": int(properties.total_memory // MIB * ram_fraction),
             "compute_units": properties.multi_processor_count,
         })
     return devices
@@ -84,7 +84,7 @@ def device_from_system(ram_fraction: float = 0.8) -> dict:
     return {
         "name": "cpu",
         "type": "cpu",
-        "ram_mb": int(pages * page_size * ram_fraction / MIB),
+        "ram": int(pages * page_size * ram_fraction / MIB),
         "compute_units": core_count,
     }
 

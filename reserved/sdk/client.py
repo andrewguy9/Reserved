@@ -316,13 +316,13 @@ class Reservation:
 
     Typically used as a context manager:
 
-        with Reservation("train", DeviceConstraint(type="cuda", ram_mb=16384)) as r:
+        with Reservation("train", DeviceConstraint(type="cuda", ram=16384)) as r:
             model.to(r.torch_devices()[0])
             run_training()
 
     Can also be acquired manually:
 
-        r = Reservation("train", DeviceConstraint(type="cuda", ram_mb=8192))
+        r = Reservation("train", DeviceConstraint(type="cuda", ram=8192))
         (r,) = Request(r).acquire()
         ...
         r.release()
@@ -688,8 +688,8 @@ class Request:
 
     Usage:
         checkpoint, lora = Request(
-            Reservation("checkpoint", DeviceConstraint(type="cuda", ram_mb=8192)),
-            Reservation("lora",       DeviceConstraint(type="cuda", ram_mb=2048)),
+            Reservation("checkpoint", DeviceConstraint(type="cuda", ram=8192)),
+            Reservation("lora",       DeviceConstraint(type="cuda", ram=2048)),
         ).acquire()
     """
 
