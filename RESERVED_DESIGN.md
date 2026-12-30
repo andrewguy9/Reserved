@@ -44,14 +44,15 @@ reserve train type=cuda,ram=30720 -- python train.py
 
 **`reserved-generate-config`** — prints a `reserved.json` containing the CUDA
 cards torch can see and one `cpu` device. CUDA cards are named by GPU UUID with
-their memory and multiprocessor count filled in. The CPU uses the OS-reported
-logical CPU count for compute units and 80% of total system RAM, rounded down
+their memory as `ram` and multiprocessor count as `sms`. The CPU uses the OS-reported
+logical CPU count as `threads` and 80% of total system RAM as `ram`, rounded down
 to whole MiB. `--cpu-ram-fraction 0.75` selects 75% of system RAM;
 `--gpu-ram-fraction` separately scales CUDA memory and defaults to `1.0`.
 Both accept fractions in `(0, 1]`. These are host capacities; container limits
 and CPU affinity need manual budget adjustments. PyTorch must be installed,
 with CUDA support for NVIDIA detection. With no visible CUDA cards the
-generator emits just the CPU; Metal devices still need to be added by hand.
+generator emits just the CPU; Metal devices still need to be added by hand,
+using `cores` for Apple GPU core counts.
 
 **`reserve-status`** — prints the current state of all devices and active reservations. Accepts `--json` for scripting.
 
@@ -59,13 +60,13 @@ generator emits just the CPU; Metal devices still need to be added by hand.
 reserve-status
 
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: compute_units=100/100  ram=24576/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: compute_units=50/100  ram=16384/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram=49152/49152
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: sms=100/100  ram=24576/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: sms=50/100  ram=16384/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: sms=100/100  ram=49152/49152
 
 Reservations:
   a3f9c2  label=train  age=2m14s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  compute_units=50  ram=8192
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  sms=50  ram=8192
 ```
 
 ### SDKs
@@ -89,10 +90,10 @@ Defines the set of physical devices on this machine. The daemon loads this at st
 ```json
 {
   "devices": [
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda",  "ram": 24576, "compute_units": 82 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda",  "ram": 24576, "compute_units": 82 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "type": "cuda",  "ram": 49152, "compute_units": 84 },
-    { "name": "metal:0", "type": "metal", "ram": 36864, "compute_units": 100 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda",  "ram": 24576, "sms": 82 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda",  "ram": 24576, "sms": 82 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "type": "cuda",  "ram": 49152, "sms": 84 },
+    { "name": "metal:0", "type": "metal", "ram": 36864, "cores": 30 },
     { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
@@ -103,7 +104,12 @@ Common device fields are:
 - `name` — unique physical identifier, returned in grants and set as `RESERVED_DEVICE`
 - `type` — device type metadata, such as `cuda`, `metal`, `cpu`, or `service`
 - `ram` — total reservable RAM in MiB. For CUDA devices this is VRAM; for Metal this is unified memory; for CPU this is system RAM. Multiple reservations can share a device as long as combined usage fits.
-- `compute_units` — optional opaque budget. The meaning is a convention between the operator and callers. The generator uses streaming multiprocessor counts for CUDA and logical core counts for CPU.
+- `threads` — reservable logical CPU hardware threads, detected by the generator.
+- `sms` — reservable NVIDIA streaming multiprocessors, detected by the generator.
+- `cores` — reservable Apple GPU cores, configured manually for Metal devices.
+
+These native counts describe capacity within a device; they do not establish
+equivalent performance between models or architectures.
 
 These are conventions, not a closed vocabulary. Keep the flat JSON shape:
 `name` is the only required attribute: a unique non-empty string identity.
@@ -134,7 +140,7 @@ A macOS config for an Apple Silicon machine:
 ```json
 {
   "devices": [
-    { "name": "metal:0", "type": "metal", "ram": 36864, "compute_units": 100 },
+    { "name": "metal:0", "type": "metal", "ram": 36864, "cores": 30 },
     { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
@@ -151,8 +157,8 @@ A macOS config for an Apple Silicon machine:
 The daemon speaks only in explicit terms. Every allocation in a reserve request names a specific device and states exactly how much capacity to claim:
 
 ```
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  compute_units=50
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram=4096  compute_units=25
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  sms=50
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  ram=4096  sms=25
 ```
 
 This record, `DeviceAllocation`, is the only device record in the system. The client requests it, the daemon grants it back unchanged, the ledger holds it, and status reports it.
@@ -170,7 +176,7 @@ Users and applications typically don't know or care which physical device they g
 
 ```
 constraint: type=cuda  ram=8192
-constraint: type=cuda  compute_units=40
+constraint: type=cuda  sms=40
 constraint: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192   # a name pins one physical device
 ```
 
@@ -263,7 +269,7 @@ The daemon only accepts explicit allocations. Every allocation names a specific 
 | --- | --- |
 | name | Required. Physical device name (e.g. `cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780`, `metal:0`, `cpu`) |
 | ram | Amount of RAM to claim on this device |
-| compute_units | Number of compute units to claim on this device |
+| threads / sms / cores | Claim CPU hardware threads, NVIDIA SMs, or Apple GPU cores, using the configured key |
 | Any resource key | Non-negative integer amount; must be declared by the device |
 
 ### Constraint fields (SDK and CLI)
@@ -275,7 +281,7 @@ The SDK and CLI accept device constraints, which a solver resolves to allocation
 | type | Device must be this type (`cuda`, `metal`, or `cpu`) |
 | name | Device must be this physical device |
 | ram | Device must have at least this much available RAM |
-| compute_units | Device must have at least this many available compute units |
+| threads / sms / cores | Device must have the requested count available under that resource key |
 | Any string attribute | Metadata must equal the supplied value |
 | Any integer attribute | Claim that much of the named resource |
 | Any resource attribute set to `*` | Claim its full configured capacity |
@@ -391,13 +397,13 @@ A single request contains one or more reservations. Each reservation has a label
     {
       "label": "checkpoint",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "sms": 50 }
       ]
     },
     {
       "label": "lora",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "sms": 0 }
       ]
     }
   ]
@@ -418,14 +424,14 @@ The response contains one entry per reservation, each with its own `reservation_
       "reservation_id": "a3f9c2",
       "label": "checkpoint",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "sms": 50 }
       ]
     },
     {
       "reservation_id": "b7e1d4",
       "label": "lora",
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "sms": 0 }
       ]
     }
   ]
@@ -459,8 +465,8 @@ No resources are changed. No fds are sent.
     {
       "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780",
       "metadata": {"type": "cuda"},
-      "capacity": {"ram": 24576, "compute_units": 100},
-      "available": {"ram": 16384, "compute_units": 50}
+      "capacity": {"ram": 24576, "sms": 100},
+      "available": {"ram": 16384, "sms": 50}
     }
   ],
   "reservations": [
@@ -469,7 +475,7 @@ No resources are changed. No fds are sent.
       "label": "checkpoint",
       "created_at": 1748000000.0,
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "sms": 0 }
       ]
     },
     {
@@ -477,7 +483,7 @@ No resources are changed. No fds are sent.
       "label": "lora",
       "created_at": 1748000000.0,
       "allocations": [
-        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }
+        { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "sms": 0 }
       ]
     }
   ]
@@ -612,7 +618,7 @@ Arguments:
   LABEL             Required. Human-readable name for this reservation (e.g. "train", "infer").
                     Shown in reserve-status output and daemon logs.
   DEVICE            Constraint for one allocation. Comma-separated fields:
-                    type=TYPE, name=NAME, ram=MB, compute_units=N, or any KEY=INTEGER / KEY=STRING.
+                    type=TYPE, name=NAME, ram=MB, sms=N, or any KEY=INTEGER / KEY=STRING.
                     Any resource accepts * for full configured capacity.
                     At least one resource must resolve positive per allocation.
                     Repeat DEVICE for multiple allocations; omit it to claim no devices.
@@ -643,8 +649,8 @@ reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- pyt
 # Two CUDA allocations (distributed job)
 reserve distributed type=cuda,ram=8192 type=cuda,ram=8192 -- python distributed.py
 
-# One CUDA allocation with 40 compute units + one CPU allocation
-reserve pipeline type=cuda,compute_units=40 type=cpu,ram=32768 -- python pipeline.py
+# One CUDA allocation with 40 SMs + one CPU allocation
+reserve pipeline type=cuda,sms=40 type=cpu,ram=32768 -- python pipeline.py
 ```
 
 **What it does:**
@@ -851,9 +857,9 @@ Default output is human-readable text:
 
 ```
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available:  compute_units=100/100  ram=8192/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available:  compute_units=100/100  ram=4096/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: compute_units=100/100  ram=49152/49152
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available:  sms=100/100  ram=8192/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available:  sms=100/100  ram=4096/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782  type=cuda  available: sms=100/100  ram=49152/49152
   cpu  type=cpu  available: ram=65536/65536
 
 Reservations:

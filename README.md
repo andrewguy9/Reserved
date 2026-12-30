@@ -114,8 +114,8 @@ verification using [INSTALL.md](INSTALL.md).
 ```json
 {
   "devices": [
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram": 24576, "compute_units": 100 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda", "ram": 24576, "compute_units": 100 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram": 24576, "sms": 100 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda", "ram": 24576, "sms": 100 },
     { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
@@ -125,9 +125,9 @@ The generator names CUDA devices by GPU UUID, exactly as `nvidia-smi -L`
 prints it. The launch/torch helpers use that convention to identify a card
 regardless of driver enumeration order.
 `reserved-generate-config` writes a config for the CUDA cards torch can see,
-with each card's memory as `ram` and its multiprocessor count as `compute_units`.
+with each card's memory as `ram` and its multiprocessor count as `sms`.
 It also adds a `cpu` device with the OS-reported logical CPU count as
-`compute_units` and 80% of total system RAM as `ram`, rounded down to whole
+`threads` and 80% of total system RAM as `ram`, rounded down to whole
 MiB. Set `--cpu-ram-fraction` to choose a different share.
 `--gpu-ram-fraction` controls CUDA memory separately and defaults to `1.0`.
 Both fractions must be in `(0, 1]`.
@@ -201,7 +201,7 @@ zero expansion is valid only when another resource in that allocation is
 positive. Quote wildcard specs so the shell passes `*` literally:
 
 ```bash
-reserve train 'type=cuda,ram=*,compute_units=*' -- python train.py
+reserve train 'type=cuda,ram=*,sms=*' -- python train.py
 ```
 
 ```bash
@@ -273,7 +273,7 @@ with Reservation("infer", DeviceConstraint(type="cuda", ram=30720)) as r:
     ...
 
 # Claim the chosen device's full configured resource budgets
-with Reservation("train", DeviceConstraint(type="cuda", ram="*", compute_units="*")) as r:
+with Reservation("train", DeviceConstraint(type="cuda", ram="*", sms="*")) as r:
     model.to(r.torch_devices()[0])
     ...
 
@@ -443,8 +443,8 @@ reserve-status [--socket PATH] [--json]
 
 ```
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: compute_units=100/100  ram=16384/24576
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: compute_units=100/100  ram=24576/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: sms=100/100  ram=16384/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: sms=100/100  ram=24576/24576
 
 Reservations:
   a3f9c2  label=train  age=2m14s
@@ -487,8 +487,14 @@ The existing fields remain useful conventions:
 | `name` | Required unique identity. Hardware helpers recognize generator naming conventions such as `cuda:GPU-<uuid>` and `metal:0`. |
 | `type` | Optional conventional metadata, for example `cuda`, `metal`, `cpu`, or `service` |
 | `ram` | Total reservable RAM in MiB (VRAM for CUDA, unified memory for Metal, system RAM for CPU) |
-| `compute_units` | Optional opaque budget — convention between operator and callers |
+| `threads` | Reservable logical CPU hardware threads |
+| `sms` | Reservable NVIDIA streaming multiprocessors |
+| `cores` | Reservable Apple GPU cores in manually configured Metal devices |
 | Any other key | String metadata, or non-negative integer resource capacity |
+
+These counts describe capacity within each device. They do not normalize
+performance across CPUs, GPU vendors, or hardware generations. The generator
+detects CPU `threads` and NVIDIA `sms`; Metal `cores` are configured manually.
 
 For example, [examples/open_vocabulary.json](examples/open_vocabulary.json)
 adds a service with `model="example"` and `concurrency=2`. No daemon changes
@@ -516,8 +522,11 @@ write `DeviceConstraint(type="cuda", ram=8192)`. `type` is an ordinary
 keyword attribute and follows the same value rules as every other key.
 The CLI preserves every attribute key
 exactly as configured, with no resource aliases or resource-specific validation.
-For the generated config, write `ram=8192` and `compute_units=25`.
+For generated CUDA devices, write `ram=8192` and `sms=25`; for CPUs, use
+`threads=2`. Manually configured Metal devices can use `cores=4`.
 `ram_mb=8192` would claim a separate resource named `ram_mb`, if configured.
+The same applies to older configs using `compute_units`: request the configured
+key directly, or rename the config and callers together. No keys are translated.
 The daemon receives only
 explicit names and claims; it rechecks current capacity. Omitted claims are
 zero and are omitted from grants; explicit zero claims still require the key
@@ -592,7 +601,7 @@ status and the HTTP dashboard display the declared resource names and metadata.
 ```json
 {
   "devices": [
-    { "name": "metal:0", "type": "metal", "ram": 36864, "compute_units": 100 },
+    { "name": "metal:0", "type": "metal", "ram": 36864, "cores": 30 },
     { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }

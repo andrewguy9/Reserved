@@ -18,6 +18,9 @@ can contain devices with no counters, but those entries have no capacity to
 reserve. Query wildcards claim full configured counters and resolve in clients. The config
 generator and current examples use `ram` in MiB; older configs can keep their
 existing resource names when callers use the same names.
+The generator uses `threads` for logical CPU hardware threads and `sms` for
+NVIDIA streaming multiprocessors. Manually configured Apple GPUs use `cores`.
+These describe capacity within a device, with no performance normalization.
 
 ```json
 {"devices":[{"name":"api","type":"service","model":"example","concurrency":2}]}
@@ -456,3 +459,46 @@ Working checklist and evidence:
 - [x] Load all six example configs; validate 16 Markdown JSON documents and
   relative links; inspect the final diff and whitespace. Preserve original
   checkout changes. Remaining platform/hardware verification gaps are unchanged.
+
+## Native compute-count convention follow-up
+
+The user selected CPU `threads`, NVIDIA GPU `sms`, and Metal `cores`.
+The generator now emits `threads` from `os.cpu_count()` and `sms` from torch's
+`multi_processor_count`. Memory remains `ram` in MiB with unchanged detection,
+rounding, budgets, and fraction flags. Metal detection remains manual.
+
+Current docs, help text, config examples, and the Metal worker use these names.
+The Metal example claims `cores="*"`, so it follows the configured budget.
+The old example's arbitrary 100-unit budget is replaced with a 38-core M2 Max
+example, consistent with [Apple's specifications](https://support.apple.com/en-us/111835).
+The root legacy sample uses 82 SMs for its RTX 3090 entries, as described in
+[NVIDIA's GA102 whitepaper](https://images.nvidia.com/aem-dam/en-zz/Solutions/geforce/ampere/pdf/NVIDIA-ampere-GA102-GPU-Architecture-Whitepaper-V1.pdf),
+and 30 GPU cores for its 36 GiB M3 Max example, consistent with
+[Apple's M3 Max specifications](https://support.apple.com/en-us/117736).
+
+The runtime remains generic. It does not infer keys from device type or
+translate `compute_units`, `compute`, `threads`, `sms`, or `cores`. Older
+configs remain usable when callers request their exact keys. No fixed
+percentage scale, performance-equivalence model, or alternative-plan language
+is introduced by this naming change.
+
+Working checklist and evidence:
+
+- [x] Read generator/tests and current user, architecture, and design docs.
+  Bound the change to naming conventions and matching native-count examples.
+  Reservation policy, accounting, transport, hardware mapping, and lifetimes
+  are unchanged; their existing guarantees remain covered by the full suite.
+- [x] Update existing generator expectations. Focused generator, vocabulary,
+  wildcard, and CLI checks: **154 passed** using `.venv/bin/python -m pytest
+  tests/test_generate_config.py tests/test_open_vocabulary.py
+  tests/test_resource_wildcards.py tests/test_reserve_cli.py -q --tb=short`.
+- [x] Real isolated daemons accept numeric SDK claims and wildcard CLI claims
+  for `threads`, `sms`, and `cores`. Inherited workers receive those exact keys,
+  and closing the last lease restores all capacity. The Metal example script
+  also succeeds. CUDA properties are simulated; these checks perform resource
+  accounting without GPU execution.
+- [x] Final `PATH="$PWD/.venv/bin:$PATH" make check`: **531 passed in 66.27s**.
+  Log: `/private/tmp/reserved-native-counts-check.log`.
+- [x] Load all six root/example configs; validate 16 Markdown JSON documents
+  and relative links; inspect the final diff and whitespace. Platform and real
+  GPU verification gaps remain as documented above.

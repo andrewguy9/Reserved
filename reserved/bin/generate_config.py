@@ -33,14 +33,14 @@ Options:
 
 Detects NVIDIA GPUs through torch's device properties: each card's GPU UUID,
 total memory, and streaming multiprocessor count. Device names are
-cuda:GPU-<uuid>, ram is the card's memory in MiB, and compute_units is its
+cuda:GPU-<uuid>, ram is the card's memory in MiB, and sms is its
 multiprocessor count. Run it with no CUDA_VISIBLE_DEVICES so every card is
 listed. PyTorch must be importable (with CUDA support to detect NVIDIA GPUs).
 Also adds one cpu device with the OS-reported logical CPU count as
-compute_units and the configured fraction of total system RAM as ram,
+threads and the configured fraction of total system RAM as ram,
 rounded down to whole MiB. The default leaves 20% outside the CPU reservation
 budget for the OS and other applications. Metal devices are not detected yet;
-add them to the generated file by hand.
+add them to the generated file by hand, using cores for their GPU core count.
 
     reserved-generate-config > ~/.config/reserved/reserved.json
 """
@@ -62,17 +62,17 @@ def devices_from_torch(torch_module: Any, ram_fraction: float = 1.0) -> list[dic
             "name": f"cuda:{torch_cuda_uuid(properties)}",
             "type": "cuda",
             "ram": int(properties.total_memory // MIB * ram_fraction),
-            "compute_units": properties.multi_processor_count,
+            "sms": properties.multi_processor_count,
         })
     return devices
 
 
 def device_from_system(ram_fraction: float = 0.8) -> dict:
-    """Return a CPU record using logical cores and a fraction of total RAM."""
+    """Return a CPU record using hardware threads and a fraction of total RAM."""
     if not 0 < ram_fraction <= 1:
         raise ValueError(f"cpu_ram_fraction must be in (0, 1], got {ram_fraction}")
-    core_count = os.cpu_count()
-    if core_count is None or core_count <= 0:
+    thread_count = os.cpu_count()
+    if thread_count is None or thread_count <= 0:
         raise ValueError("cannot detect the system's logical CPU count")
     try:
         pages = os.sysconf("SC_PHYS_PAGES")
@@ -85,7 +85,7 @@ def device_from_system(ram_fraction: float = 0.8) -> dict:
         "name": "cpu",
         "type": "cpu",
         "ram": int(pages * page_size * ram_fraction / MIB),
-        "compute_units": core_count,
+        "threads": thread_count,
     }
 
 

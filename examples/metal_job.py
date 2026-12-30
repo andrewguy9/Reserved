@@ -13,6 +13,6 @@ Then run:
 from reserved.sdk.client import DeviceConstraint, Reservation
 
 
-with Reservation("metal-example", DeviceConstraint(type="metal", ram=10240, compute_units=100)) as r:
+with Reservation("metal-example", DeviceConstraint(type="metal", ram=10240, cores="*")) as r:
     print(f"got {r.devices[0].name}, reservation {r.reservation_id}")
     input("press enter to release...")

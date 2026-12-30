@@ -1,9 +1,9 @@
 {
   "devices": [
-    { "name": "cuda:0", "type": "cuda",  "model": "rtx3090", "ram": 24576, "compute_units": 100 },
-    { "name": "cuda:1", "type": "cuda",  "model": "rtx3090", "ram": 24576, "compute_units": 100 },
-    { "name": "cuda:2", "type": "cuda",  "model": "a6000",   "ram": 49152, "compute_units": 100 },
-    { "name": "metal:0","type": "metal", "model": "m3-max",  "ram": 36864, "compute_units": 100 },
+    { "name": "cuda:0", "type": "cuda",  "model": "rtx3090", "ram": 24576, "sms": 82 },
+    { "name": "cuda:1", "type": "cuda",  "model": "rtx3090", "ram": 24576, "sms": 82 },
+    { "name": "cuda:2", "type": "cuda",  "model": "a6000",   "ram": 49152, "sms": 84 },
+    { "name": "metal:0","type": "metal", "model": "m3-max",  "ram": 36864, "cores": 30 },
     { "name": "cpu",    "type": "cpu",                        "ram": 65536 }
   ]
 }

@@ -162,7 +162,7 @@ Acquire or adopt the lease inside the worker before loading the model. Keep
 that reservation for as long as the model occupies the device, including idle
 time between batches.
 Budget for the model plus peak batch memory and other allocations. Supply
-nonnegative amounts: omitted RAM and compute amounts default to zero, which
+nonnegative amounts: omitted resources default to zero, which
 claims none of that capacity. Device selection alone does not reserve its RAM.
 
 Call `reservation.check()` before each batch or at other natural checkpoints.

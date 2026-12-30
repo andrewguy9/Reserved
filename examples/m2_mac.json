@@ -4,7 +4,7 @@
       "name": "metal:0",
       "type": "metal",
       "ram": 65536,
-      "compute_units": 100
+      "cores": 38
     },
     {
       "name": "cpu",

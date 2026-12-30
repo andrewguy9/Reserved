@@ -22,7 +22,7 @@
 The daemon speaks only in explicit terms. Every allocation names a physical device and states exactly how much capacity to claim:
 
 ```
-allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  compute_units=50
+allocation: name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192  sms=50
 ```
 
 No wildcards. No type matching. The daemon checks whether the named device has sufficient capacity and subtracts if so.
@@ -33,6 +33,9 @@ ledger or creating leases. A reservation with no allocations remains valid.
 
 The generator uses `ram` in MiB for CPU and GPU memory capacity. This is a naming
 convention; the core, SDK, CLI, and protocol use resource keys exactly as configured.
+It emits `threads` for logical CPU hardware threads and `sms` for NVIDIA streaming
+multiprocessors. Manually configured Apple GPUs use `cores`. These are local
+capacity counts, with no performance conversion between device types.
 
 ### Constraint language (SDK and CLI)
 
@@ -98,11 +101,11 @@ Line-delimited JSON over a Unix domain socket. Each message is one JSON object t
   "reservations": [
     {
       "label": "checkpoint",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "sms": 50 }]
     },
     {
       "label": "lora",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "sms": 0 }]
     }
   ]
 }
@@ -117,12 +120,12 @@ Line-delimited JSON over a Unix domain socket. Each message is one JSON object t
     {
       "reservation_id": "a3f9c2",
       "label": "checkpoint",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "compute_units": 50 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 8192, "sms": 50 }]
     },
     {
       "reservation_id": "b7e1d4",
       "label": "lora",
-      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "compute_units": 0 }]
+      "allocations": [{ "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", "ram": 2048, "sms": 0 }]
     }
   ]
 }
