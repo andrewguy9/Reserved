@@ -100,7 +100,7 @@ def multi_reserve_wire() -> bytes:
 
 def available_ram(ledger, device_name):
     return next(
-        da.available_ram_mb
+        da.available["ram_mb"]
         for da in ledger.availability
         if da.device.name == device_name
     )
@@ -302,7 +302,7 @@ def test_lease_close_releases_only_the_matching_reservation():
     assert {r.reservation_id for r in next_state.ledger.reservations} == {second_lease}
     assert available_ram(next_state.ledger, "cuda:GPU-00000000-0000-0000-0000-000000000000") == (
         available_ram(reserved_state.ledger, "cuda:GPU-00000000-0000-0000-0000-000000000000")
-        + first_reservation.allocations[0].ram_mb
+        + first_reservation.allocations[0].resources["ram_mb"]
     )
 
     restored_state, effects = step(next_state, LeaseClosed(second_lease))

@@ -114,23 +114,23 @@ verification using [INSTALL.md](INSTALL.md).
 ```json
 {
   "devices": [
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram_mb": 24576, "compute_units": 100 },
-    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda", "ram_mb": 24576, "compute_units": 100 },
-    { "name": "cpu", "type": "cpu", "ram_mb": 65536 }
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", "type": "cuda", "ram": 24576, "sms": 100 },
+    { "name": "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", "type": "cuda", "ram": 24576, "sms": 100 },
+    { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
 ```
 
-CUDA devices are named by GPU UUID, exactly as `nvidia-smi -L` prints it, so a
-name identifies one specific card regardless of driver enumeration order.
+The generator names CUDA devices by GPU UUID, exactly as `nvidia-smi -L`
+prints it. The launch/torch helpers use that convention to identify a card
+regardless of driver enumeration order.
 `reserved-generate-config` writes a config for the CUDA cards torch can see,
-with each card's memory as `ram_mb` and its multiprocessor count as `compute_units`.
+with each card's memory as `ram` and its multiprocessor count as `sms`.
 It also adds a `cpu` device with the OS-reported logical CPU count as
-`compute_units` and 80% of total system RAM as `ram_mb`, rounded down to whole
-MiB. This leaves 20% outside the CPU reservation budget for the OS and other
-applications. Set `--cpu-ram-fraction` to choose a different share; for example,
-`0.75` means 75%. `--gpu-ram-fraction` controls CUDA memory separately
-and defaults to `1.0`. Both fractions must be in `(0, 1]`.
+`threads` and 80% of total system RAM as `ram`, rounded down to whole
+MiB. Set `--cpu-ram-fraction` to choose a different share.
+`--gpu-ram-fraction` controls CUDA memory separately and defaults to `1.0`.
+Both fractions must be in `(0, 1]`.
 
 Create `~/.config/reserved` with `mkdir -p ~/.config/reserved` and save the JSON
 as `reserved.json` there (or pass `--config PATH`). Adapt the devices and budgets
@@ -184,38 +184,31 @@ Each `DEVICE` is one allocation in the reservation, written as comma-separated f
 
 | Field | Effect |
 | --- | --- |
-| `type=TYPE` | Device type: `cuda`, `metal`, or `cpu` |
-| `ram=MB` or `ram=*` | RAM to claim in MB, or the device's full configured RAM |
-| `compute=N` or `compute=*` | Compute units to claim, or the device's full configured compute budget |
+| `type=TYPE` | Match device type metadata, such as `cuda`, `metal`, or `cpu` |
 | `name=NAME` | Pin to a physical device by its configured name |
+| `KEY=INTEGER` | Claim any configured resource, such as `concurrency=2` |
+| `KEY=STRING` | Match any string metadata, such as `model=rtx-a6000` |
+| `KEY=*` | Claim that resource's full configured capacity |
 
-`ram_mb` and `compute_units` are aliases for `ram` and `compute`. Each amount
-is a non-negative integer or `*`; omitted amounts remain zero. A wildcard
-claims the chosen device's configured total for that resource, which may be
-below its physical capacity. The entire amount must be available: a device
-with 24 GB configured and 8 GB free cannot satisfy `ram=*`. Resources are
-independent, so `ram=*,compute=12` claims all configured RAM and 12 compute
-units. A configured zero budget expands to zero.
+Each allocation must claim a positive amount of at least one resource.
+Metadata-only or name-only constraints fail on acquisition; omit `DEVICE`
+entirely for a marker reservation that claims no devices. Every supplied field
+must match the selected device. Unknown fields fail instead of being ignored.
 
-Each device must resolve to positive RAM or compute. Omitted resource fields
-default to zero, so `type=cuda` or `name=...` alone is an error; use, for example,
-`type=cuda,ram=8192` or `type=cuda,compute=1`. This rule applies to each device
-allocation, even when another allocation in the reservation claims resources.
-A wildcard that expands to zero is valid only if the same allocation claims
-another resource positively. The solver skips candidates whose resolved claims
-are all zero. A reservation with no `DEVICE` arguments remains valid and claims
-no devices.
-
-Every supplied field must be satisfied. Other field names survive parsing, but
-the built-in solvers reject them as unsatisfiable, including alongside valid
-wildcards. For example, `reserve typo 'type=cpu,ram=*,rma=512' -- true` exits 1
-without acquiring a reservation or running `true`.
+A wildcard claims the configured total, so a device with 24 GB configured and
+8 GB free cannot satisfy `ram=*`. Each resource expands independently; a
+zero expansion is valid only when another resource in that allocation is
+positive. Quote wildcard specs so the shell passes `*` literally:
 
 ```bash
-# Any CUDA device with 8GB VRAM
+reserve train 'type=cuda,ram=*,sms=*' -- python train.py
+```
+
+```bash
+# Any CUDA device
 reserve infer type=cuda,ram=8192 -- python infer.py
 
-# Apple Silicon (Metal/MPS), with 8GB unified memory
+# Apple Silicon (Metal/MPS)
 reserve infer type=metal,ram=8192 -- python infer.py
 
 # Needs 30GB VRAM
@@ -224,15 +217,8 @@ reserve train type=cuda,ram=30720 -- python train.py
 # Pin to a physical device
 reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py
 
-# Claim all configured RAM and compute on a physical device
-# Quote wildcard specs so the shell passes the asterisks literally.
-reserve train 'name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram_mb=*,compute=*' -- python train.py
-
 # Two distinct CUDA devices (distributed job)
 reserve distributed name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780,ram=1024 name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781,ram=1024 -- python distributed.py
-
-# Prefer spreading across cards when capacity allows
-reserve pipeline type=cuda,ram=8192 type=cuda,ram=8192 --solver spread -- python pipeline.py
 ```
 
 See the [runnable NVIDIA CUDA examples](examples/README.md#nvidia-cuda) for
@@ -245,7 +231,7 @@ configs and a PyTorch worker for one or two cards.
 | `CUDA_VISIBLE_DEVICES` | Distinct GPU UUIDs of the granted CUDA devices in first-grant order, defining the child's CUDA view |
 | `RESERVED_DEVICE` | Physical name of the first granted accelerator, or the first device for a CPU-only grant |
 | `RESERVED_DEVICES` | Comma-separated physical device names in grant order |
-| `RESERVED_GRANTED_ALLOCATIONS` | JSON array of granted allocations (`name`, `ram_mb`, `compute_units`) for SDK adoption |
+| `RESERVED_GRANTED_ALLOCATIONS` | JSON array of granted allocations (`name` and the explicit resource claims) for SDK adoption |
 | `RESERVED_ID` | Reservation ID |
 | `RESERVED_FD` | File descriptor number of the lease fd |
 
@@ -253,7 +239,7 @@ configs and a PyTorch worker for one or two cards.
 starts; see [Launch a worker under a reservation](#launch-a-worker-under-a-reservation).
 
 For `reserve infer name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python infer.py`, the daemon
-grants 8192 MB on that card. The worker sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set
+grants that card. The worker sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set
 to `cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782` and `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782`.
 PyTorch uses logical `cuda:0` in that process.
 
@@ -271,29 +257,29 @@ from reserved.sdk.errors import ReservationError, DaemonNotRunningError, Reserva
 ### Single reservation
 
 ```python
-# Any CUDA device with 8GB VRAM
-with Reservation("infer", DeviceConstraint("cuda", ram_mb=8192)) as r:
+# Any CUDA device
+with Reservation("infer", DeviceConstraint(type="cuda", ram=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 
 # Metal (Apple Silicon)
-with Reservation("infer", DeviceConstraint("metal", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(type="metal", ram=8192)) as r:
     model.to(r.torch_devices()[0])   # torch.device("mps")
     run_model()
 
 # Needs 30GB VRAM
-with Reservation("infer", DeviceConstraint("cuda", ram_mb=30720)) as r:
+with Reservation("infer", DeviceConstraint(type="cuda", ram=30720)) as r:
     model.to(r.torch_devices()[0])
     ...
 
-# Claim all configured RAM and compute on whichever CUDA device is chosen
-with Reservation("train", DeviceConstraint("cuda", ram_mb="*", compute_units="*")) as r:
+# Claim the chosen device's full configured resource budgets
+with Reservation("train", DeviceConstraint(type="cuda", ram="*", sms="*")) as r:
     model.to(r.torch_devices()[0])
     ...
 
 # Two distinct CUDA devices, released together
-with Reservation("distributed", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram_mb=1024),
-                 DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", ram_mb=1024)) as r:
+with Reservation("distributed", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780", ram=1024),
+                 DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781", ram=1024)) as r:
     devices = r.torch_devices()
     run_distributed(devices)
 ```
@@ -307,8 +293,8 @@ fresh acquisition.
 ```python
 # Runs against the CPU config in the getting-started walkthrough.
 first, second = Request(
-    Reservation("first", DeviceConstraint("cpu", ram_mb=256)),
-    Reservation("second", DeviceConstraint("cpu", ram_mb=256)),
+    Reservation("first", DeviceConstraint(type="cpu", ram=256)),
+    Reservation("second", DeviceConstraint(type="cpu", ram=256)),
 ).acquire()
 
 try:
@@ -328,12 +314,10 @@ that capacity before releasing it; Reserved does not free GPU memory itself.
 
 A constraint with `name=` pins one physical device. The solver only checks
 that the capacity fits, and the daemon checks again when it grants.
-Use `ram_mb="*"` and `compute_units="*"` to claim that device's configured
-totals without looking up its budgets. Omitted amounts still default to zero.
 
 ```python
 # Pin directly to a physical device
-with Reservation("infer", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", ram_mb=8192)) as r:
+with Reservation("infer", DeviceConstraint(name="cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782", ram=8192)) as r:
     model.to(r.torch_devices()[0])
     run_model()
 ```
@@ -377,7 +361,7 @@ listed in `pass_fds`. Remaining keyword arguments go to `subprocess.Popen`.
 ```python
 from reserved.sdk import Reservation, DeviceConstraint
 
-with Reservation("tts", DeviceConstraint("cuda", ram_mb=8192)) as r:
+with Reservation("tts", DeviceConstraint(type="cuda", ram=8192)) as r:
     worker = r.popen(["/path/to/tts-env/bin/python", "-m", "tts_worker"])
     worker.wait()
 ```
@@ -397,7 +381,7 @@ imports only from its own environment. Further positional arguments are the
 module's arguments; keyword arguments go to `subprocess.Popen`.
 
 ```python
-with Reservation("tts", DeviceConstraint("cuda", ram_mb=8192)) as r:
+with Reservation("tts", DeviceConstraint(type="cuda", ram=8192)) as r:
     worker = r.popen_python("/path/to/tts-env", "tts_worker", "--port", "9000")
     worker.wait()
 ```
@@ -436,18 +420,13 @@ For PyTorch device selection, use `cpu` or a `cpu:` name for CPU grants and
 Call `check()` at natural checkpoints. Raises `ReservationExpiredError` if the daemon has restarted and the lease is gone.
 
 ```python
-with Reservation("train", DeviceConstraint("cuda", ram_mb=16384)) as r:
+with Reservation("train", DeviceConstraint(type="cuda", ram=16384)) as r:
     for epoch in range(num_epochs):
         r.check()
         train_epoch(model, data)
 ```
 
 ### Errors
-
-Every constraint must resolve to a positive `ram_mb` or `compute_units` claim;
-omitted amounts are zero. `DeviceConstraint("cuda")` and a name-only constraint
-raise `ReservationError` on acquisition. `Reservation("marker")` with no
-constraints remains valid and claims no devices.
 
 - `ReservationError` — raised for rejected requests, invalid inherited handoffs, or PyTorch device mapping errors.
 - `DaemonNotRunningError` — raised when the daemon socket is not found.
@@ -464,12 +443,12 @@ reserve-status [--socket PATH] [--json]
 
 ```
 Devices:
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  cuda  available: 16384/24576 MB  100/100 compute
-  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  cuda  available: 24576/24576 MB  100/100 compute
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  type=cuda  available: sms=100/100  ram=16384/24576
+  cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456781  type=cuda  available: sms=100/100  ram=24576/24576
 
 Reservations:
   a3f9c2  label=train  age=2m14s
-    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  8192 MB
+    cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456780  ram=8192
 ```
 
 Use `--json` for scripting:
@@ -482,22 +461,148 @@ reserve-status --json | jq '.reservations | length'
 
 ## Resource config
 
-Devices have the following fields:
+This experimental branch keeps the flat config but makes its vocabulary open.
+`name` is the only required attribute: a unique, non-empty string identity.
+All other attributes are optional and open-ended, including `type`. String
+values are immutable metadata; non-negative integers are reservable capacity. Booleans, fractional numbers, null, arrays, and
+objects are rejected. A numeric fact must be represented as a string in this
+model. Resource names and units are conventions between operators and callers.
+
+For example, a name-only device, a counter pool, and a metadata-only device
+are all valid:
+
+```json
+{"devices":[{"name":"mutex"},{"name":"pool","slots":4},{"name":"room","zone":"west"}]}
+```
+
+No metadata is inferred from the name. A `type="cuda"` constraint matches only
+when that metadata is present in the config. Device names are opaque during
+configuration, acquisition, and adoption. Optional launch/torch helpers interpret
+hardware naming conventions and report an error when an address is unsupported.
+
+The existing fields remain useful conventions:
 
 | Field | Description |
 | --- | --- |
-| `name` | Unique physical identifier. CUDA uses `cuda:GPU-<uuid>` with the lowercase UUID printed by `nvidia-smi -L`. Metal uses `metal:0`. |
-| `type` | `cuda`, `metal`, or `cpu` |
-| `ram_mb` | Total reservable RAM (VRAM for CUDA, unified memory for Metal, system RAM for CPU) |
-| `compute_units` | Optional opaque budget — convention between operator and callers |
+| `name` | Required unique identity. Hardware helpers recognize generator naming conventions such as `cuda:GPU-<uuid>` and `metal:0`. |
+| `type` | Optional conventional metadata, for example `cuda`, `metal`, `cpu`, or `service` |
+| `ram` | Total reservable RAM in MiB (VRAM for CUDA, unified memory for Metal, system RAM for CPU) |
+| `threads` | Reservable logical CPU hardware threads |
+| `sms` | Reservable NVIDIA streaming multiprocessors |
+| `cores` | Reservable Apple GPU cores in manually configured Metal devices |
+| Any other key | String metadata, or non-negative integer resource capacity |
+
+These counts describe capacity within each device. They do not normalize
+performance across CPUs, GPU vendors, or hardware generations. The generator
+detects CPU `threads` and NVIDIA `sms`; Metal `cores` are configured manually.
+
+For example, [examples/open_vocabulary.json](examples/open_vocabulary.json)
+adds a service with `model="example"` and `concurrency=2`. No daemon changes
+are needed for those keys:
+
+```bash
+reserved --config examples/open_vocabulary.json --socket /tmp/reserved-vocabulary.sock
+# In another terminal, hold one of its two slots until the command exits:
+reserve --socket /tmp/reserved-vocabulary.sock demo type=service,model=example,concurrency=1 -- sleep 30
+```
+
+```python
+with Reservation("call", DeviceConstraint(type="service", model="example", concurrency=1),
+                 socket_path="/tmp/reserved-vocabulary.sock") as r:
+    assert r.devices[0].resources["concurrency"] == 1
+    call_service()
+```
+
+`DeviceConstraint(*, name=None, **attributes)` interprets strings
+as metadata equality filters and integers as claims. Resource queries also
+accept `"*"` for the selected device's full configured
+capacity. Wildcards resolve to integers in the client, before submission.
+Constraints and their metadata/resource maps are immutable. There is no positional type shorthand:
+write `DeviceConstraint(type="cuda", ram=8192)`. `type` is an ordinary
+keyword attribute and follows the same value rules as every other key.
+The CLI preserves every attribute key
+exactly as configured, with no resource aliases or resource-specific validation.
+For generated CUDA devices, write `ram=8192` and `sms=25`; for CPUs, use
+`threads=2`. Manually configured Metal devices can use `cores=4`.
+`ram_mb=8192` would claim a separate resource named `ram_mb`, if configured.
+The same applies to older configs using `compute_units`: request the configured
+key directly, or rename the config and callers together. No keys are translated.
+The daemon receives only
+explicit names and claims; it rechecks current capacity. Omitted claims are
+zero and are omitted from grants; explicit zero claims still require the key
+to exist on the device. Each device allocation must include a positive claim;
+empty and all-zero allocations are rejected atomically. A name-only config
+entry is valid catalog metadata but has no capacity to reserve. Negative claims
+and malformed wire values are rejected.
+`DeviceAllocation(name, **resources)` exposes `.name` and an immutable
+`.resources` map, replacing `.ram_mb` and `.compute_units` fields and fixed
+positional resource arguments.
+
+Placement compares device counts across **existing and incoming reservations**,
+independently of resource names and units. Existing placements remain fixed.
+`ConsolidateSolver()` minimizes the number of devices in use after adding the
+new request, so it prefers occupied devices that still fit. `SpreadSolver()`
+keeps each incoming reservation compact, then minimizes sharing with existing
+and incoming reservations. Each pair sharing a device counts once for that
+device. Sharing or splitting remains allowed when necessary.
+
+For example, if A holds 10% of one device and B then asks for 20%, Consolidate
+puts B with A when it fits; Spread chooses an idle eligible device. Ties between
+equally suitable devices follow config order. Resource amounts determine fit,
+not placement preference. Zero-resource leases still count as device users,
+and repeated allocations count once per reservation on each device.
+
+Given two service devices, each configured with `concurrency: 10`, these are
+separate acquisitions against the daemon's current state:
+
+```python
+from reserved.sdk import SpreadSolver
+
+with Reservation("A", DeviceConstraint(type="service", concurrency=1)) as first:
+    with Reservation("B", DeviceConstraint(type="service", concurrency=2),
+                     solver=SpreadSolver()) as second:
+        assert first.devices[0].name != second.devices[0].name
+```
+
+The same policy applies to `reserve --solver spread` in a separate CLI
+invocation and to multiple incoming reservations in an SDK `Request`. The
+first reservation selects the solver for a `Request`. Inside one reservation,
+both policies keep its allocations together where feasible; use explicit
+names when separate devices are required today.
+
+Custom solvers now receive `solve(specs, snapshot)`, where `snapshot` is the
+full daemon status object containing both `devices` and `reservations`, rather
+than only the device array. Missing reservation context is an error. Available
+capacity already excludes active claims and is not subtracted again.
+The experimental `resource=` solver argument is removed.
+
+Placement preferences use one snapshot and are best effort under concurrent
+acquisitions. The daemon still atomically rechecks concrete resource claims;
+it does not enforce a client solver's preferred separation.
+
+Placement uses branch-and-bound with memoized search states. Large ambiguous
+requests can take exponential time; there is no implicit search cutoff or
+resource-based heuristic, and these solvers do not yet implement variables or
+cross-device predicates.
+
+Status device JSON now has `name`, `metadata`, `capacity`, and `available`:
+
+```json
+{"name":"inference-api","metadata":{"type":"service","model":"example"},"capacity":{"concurrency":2},"available":{"concurrency":1}}
+```
+
+This status shape and the SDK allocation field access are experimental API
+changes. Update the daemon, launchers, and workers together. Config stays flat,
+and request/grant allocations remain flat (`name` plus the claims). Human
+status and the HTTP dashboard display the declared resource names and metadata.
 
 **Apple Silicon (macOS) config:**
 
 ```json
 {
   "devices": [
-    { "name": "metal:0", "type": "metal", "ram_mb": 36864, "compute_units": 100 },
-    { "name": "cpu", "type": "cpu", "ram_mb": 65536 }
+    { "name": "metal:0", "type": "metal", "ram": 36864, "cores": 30 },
+    { "name": "cpu", "type": "cpu", "ram": 65536 }
   ]
 }
 ```

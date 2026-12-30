@@ -162,7 +162,7 @@ Acquire or adopt the lease inside the worker before loading the model. Keep
 that reservation for as long as the model occupies the device, including idle
 time between batches.
 Budget for the model plus peak batch memory and other allocations. Supply
-nonnegative amounts: omitted RAM and compute amounts default to zero, which
+nonnegative amounts: omitted resources default to zero, which
 claims none of that capacity. Device selection alone does not reserve its RAM.
 
 Call `reservation.check()` before each batch or at other natural checkpoints.
@@ -194,7 +194,7 @@ An orchestrating Python process can perform the same handoff without the CLI:
 ```python
 from reserved import sdk
 
-with sdk.Reservation("model-worker", sdk.DeviceConstraint("cuda", ram_mb=8192)) as r:
+with sdk.Reservation("model-worker", sdk.DeviceConstraint(type="cuda", ram=8192)) as r:
     worker = r.popen(["/absolute/path/to/model-env/bin/python", "-m", "model_worker"])
     worker.wait()
 ```
@@ -207,7 +207,7 @@ runs from another virtual environment, follow
 ### CUDA device indices
 
 The CLI sets `CUDA_VISIBLE_DEVICES` to the granted GPU UUIDs. A worker
-launched with `reserve model-worker name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782 -- python -m model_worker`
+launched with `reserve model-worker name=cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782,ram=8192 -- python -m model_worker`
 sees `RESERVED_DEVICE` and `RESERVED_DEVICES` set to that name and
 `CUDA_VISIBLE_DEVICES=GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782`.
 
@@ -271,7 +271,7 @@ Name the worker's environment and the module to run:
 ```python
 from reserved import sdk
 
-with sdk.Reservation("model-worker", sdk.DeviceConstraint("cuda", ram_mb=8192)) as r:
+with sdk.Reservation("model-worker", sdk.DeviceConstraint(type="cuda", ram=8192)) as r:
     worker = r.popen_python("/absolute/path/to/model-env", "model_worker")
     worker.wait()
 ```

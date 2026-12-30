@@ -55,26 +55,26 @@ def parse_request(line: bytes | str) -> dict:
 
 
 def _allocation_from_wire(obj: dict) -> DeviceAllocation:
-    return DeviceAllocation(
-        name=obj["name"],
-        ram_mb=int(obj.get("ram_mb", 0)),
-        compute_units=int(obj.get("compute_units", 0)),
-    )
+    if not isinstance(obj, dict):
+        raise ValueError("allocation must be an object")
+    return DeviceAllocation(obj["name"], **{k: v for k, v in obj.items() if k != "name"})
 
 
 def _allocation_to_wire(allocation: DeviceAllocation) -> dict:
-    return {
-        "name": allocation.name,
-        "ram_mb": allocation.ram_mb,
-        "compute_units": allocation.compute_units,
-    }
+    return {"name": allocation.name, **allocation.resources}
 
 
 def wire_to_reserve_request(obj: dict) -> ReserveRequest:
     """Convert a parsed wire dict to a ReserveRequest."""
     raw_reservations = obj.get("reservations", [])
+    if not isinstance(raw_reservations, list):
+        raise ValueError("reservations must be an array")
     reservations = []
     for r in raw_reservations:
+        if not isinstance(r, dict) or not isinstance(r.get("label"), str):
+            raise ValueError("each reservation requires a string label")
+        if not isinstance(r.get("allocations", []), list):
+            raise ValueError("allocations must be an array")
         reservations.append(ReservationRequest(
             label=r["label"],
             allocations=tuple(_allocation_from_wire(a) for a in r.get("allocations", [])),
@@ -136,12 +136,10 @@ def status_result_to_wire(result: StatusResult) -> bytes:
     obj = {
         "devices": [
             {
-                "name": d.name,
-                "type": d.type,
-                "ram_mb": d.ram_mb,
-                "available_ram_mb": d.available_ram_mb,
-                "compute_units": d.compute_units,
-                "available_compute_units": d.available_compute_units,
+                "name": d.device.name,
+                "metadata": dict(d.device.metadata),
+                "capacity": dict(d.device.capacity),
+                "available": dict(d.available),
             }
             for d in result.devices
         ],

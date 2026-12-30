@@ -9,7 +9,7 @@ Public API:
   Reservation.popen_python(env_dir, module, *args, **kwargs)  # python -P -m from another environment
   Reservation.child_env(base_env)     # launcher variables for such a child
   Reservation.lease_fd                # descriptor for a custom launcher
-  DeviceConstraint(type, *, name=None, ram_mb=0, compute_units=0, extra_fields=None)
+  DeviceConstraint(*, name=None, **attributes)
   torch_device(allocation)   # PyTorch device for one granted DeviceAllocation
   torch_cuda_uuid(properties)  # GPU-<uuid> of a torch CUDA device
 """
@@ -19,17 +19,19 @@ from __future__ import annotations
 import array
 import json
 import os
+import re
 import select
 import socket
 import subprocess
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 
 from reserved import protocol
-from reserved.core import DeviceAllocation, ReserveRequest, cuda_uuid
+from reserved.core import DeviceAllocation, ReserveRequest, split_attributes
 from reserved.paths import client_socket_override as _get_socket_override, client_socket_paths
 from reserved.sdk.errors import (
     DaemonNotRunningError,
@@ -59,51 +61,59 @@ os.register_at_fork(after_in_child=_reset_inherited_lease_lock)
 # Device constraints (in-process only, never serialized)
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(frozen=True, init=False)
 class DeviceConstraint:
-    """What a reservation needs from one device; the solver picks the device.
+    """Match metadata or claim counters; '*' claims full configured capacity.
 
-    Every field given narrows the choice. ``type`` must match the device's
-    configured type, ``name`` pins one physical device, and ``ram_mb`` and
-    ``compute_units`` must fit in its available capacity. Each amount is a
-    non-negative integer or ``"*"`` for the device's full configured capacity
-    of that resource. Omitted amounts remain zero. The solver turns each
-    constraint into a DeviceAllocation with explicit integer amounts.
-    At least one resolved amount must be positive; zero-resource constraints
-    raise ReservationError on acquisition.
-    ``extra_fields`` retains unrecognized fields; the built-in solvers cannot
-    satisfy them and reject the constraint rather than ignore them.
+    Each constraint must resolve to a positive claim on at least one resource.
+    A reservation with no constraints is a marker that claims no devices.
     """
-    type: str | None = None
-    name: str | None = None
-    ram_mb: int | Literal["*"] = 0
-    compute_units: int | Literal["*"] = 0
-    extra_fields: dict[str, str] = field(default_factory=dict)
+    name: str | None
+    metadata: Mapping[str, str]
+    resources: Mapping[str, int | Literal["*"]]
 
     def __init__(
-        self,
-        type: str | None = None,
-        *,
-        name: str | None = None,
-        ram_mb: int | Literal["*"] = 0,
-        compute_units: int | Literal["*"] = 0,
-        extra_fields: Mapping[str, str] | None = None,
+        self, *, name: str | None = None,
+        **attributes: str | int,
     ) -> None:
-        for field, value in (("ram_mb", ram_mb), ("compute_units", compute_units)):
-            if value != "*" and (
-                not isinstance(value, int) or isinstance(value, bool) or value < 0
-            ):
-                raise ValueError(f"{field} must be a non-negative integer or '*'")
-        self.type = type
-        self.name = name
-        self.ram_mb = ram_mb
-        self.compute_units = compute_units
-        self.extra_fields = dict(extra_fields) if extra_fields is not None else {}
+        if name is not None and (not isinstance(name, str) or not name):
+            raise ValueError("name must be a non-empty string")
+        metadata, resources = split_attributes(attributes)
+        wildcards = {key: value for key, value in metadata.items() if value == "*"}
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "metadata", MappingProxyType({
+            key: value for key, value in metadata.items() if key not in wildcards
+        }))
+        object.__setattr__(self, "resources", MappingProxyType({**resources, **wildcards}))
 
 
 # ---------------------------------------------------------------------------
 # PyTorch device resolution for granted allocations
 # ---------------------------------------------------------------------------
+
+_CUDA_UUID = re.compile(
+    r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
+
+
+def cuda_uuid(name: str) -> str:
+    """Interpret the CUDA launch/torch convention ``cuda:GPU-<uuid>``.
+
+    The UUID identifies physical CUDA hardware. It is what ``nvidia-smi -L``
+    prints, what ``CUDA_VISIBLE_DEVICES`` accepts, and what torch reports for
+    each visible device, so no enumeration order is involved anywhere. The hex
+    digits must be lowercase, exactly as the driver prints them. Raises
+    ValueError for any other name, including non-CUDA names.
+    """
+    kind, sep, uuid_text = name.partition(":")
+    if kind != "cuda" or not sep or not _CUDA_UUID.match(uuid_text):
+        raise ValueError(
+            f"invalid CUDA device name {name!r}: must be 'cuda:GPU-<uuid>' "
+            "with the lowercase UUID printed by 'nvidia-smi -L'"
+        )
+    return uuid_text
+
+
 
 def torch_device(allocation: DeviceAllocation) -> Any:
     """Return the process-local PyTorch device for one granted allocation.
@@ -244,6 +254,7 @@ def _send_reserve(
     Returns (response_dict, list_of_fds).
     """
     sock = _connect(socket_path)
+    received_fds: list[int] = []
     try:
         wire = protocol.reserve_request_to_wire(request)
         sock.sendall(wire)
@@ -251,7 +262,6 @@ def _send_reserve(
         # Receive response + SCM_RIGHTS fds.
         # We may need to call recvmsg multiple times if the response is large.
         buf = b""
-        received_fds: list[int] = []
 
         # First recvmsg — should arrive with the fds attached.
         chunk, fds = _recv_fds(sock, 65536, num_reservations)
@@ -267,7 +277,27 @@ def _send_reserve(
 
         line, _, _ = buf.partition(b"\n")
         resp = protocol.parse_response(line)
+        if resp.get("ok"):
+            try:
+                grants = resp["reservations"]
+                if (not isinstance(grants, list) or len(grants) != num_reservations
+                        or len(received_fds) != num_reservations):
+                    raise ValueError("grant and lease counts must match the request")
+                for granted in grants:
+                    if not isinstance(granted["reservation_id"], str) or not granted["reservation_id"]:
+                        raise ValueError("grant requires a reservation id")
+                    if not isinstance(granted["allocations"], list):
+                        raise ValueError("granted allocations must be an array")
+                    for allocation in granted["allocations"]:
+                        _granted_allocation(allocation)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ReservationError(f"invalid grant response: {exc}") from exc
         return resp, received_fds
+    except BaseException:
+        # Until this function returns, received descriptors belong to it.
+        for fd in received_fds:
+            os.close(fd)
+        raise
     finally:
         sock.close()
 
@@ -286,13 +316,13 @@ class Reservation:
 
     Typically used as a context manager:
 
-        with Reservation("train", DeviceConstraint("cuda", ram_mb=16384)) as r:
+        with Reservation("train", DeviceConstraint(type="cuda", ram=16384)) as r:
             model.to(r.torch_devices()[0])
             run_training()
 
     Can also be acquired manually:
 
-        r = Reservation("train", DeviceConstraint("cuda", ram_mb=16384))
+        r = Reservation("train", DeviceConstraint(type="cuda", ram=8192))
         (r,) = Request(r).acquire()
         ...
         r.release()
@@ -347,7 +377,7 @@ class Reservation:
 
         status = _query_status(socket_path)
         try:
-            req = self._solver.solve([(self.label, self._constraints)], status["devices"])
+            req = self._solver.solve([(self.label, self._constraints)], status)
         except ValueError as exc:
             raise ReservationError(str(exc)) from exc
 
@@ -568,7 +598,10 @@ def _lease_environment(
     cuda_uuids: list[str] = []
     for name in physical_names:
         if name.partition(":")[0] == "cuda":
-            token = cuda_uuid(name)
+            try:
+                token = cuda_uuid(name)
+            except ValueError as exc:
+                raise ReservationError(str(exc)) from exc
             if token not in cuda_uuids:
                 cuda_uuids.append(token)
 
@@ -595,21 +628,8 @@ def _lease_environment(
 
 
 def _granted_allocation(record: Any) -> DeviceAllocation:
-    """Parse one granted allocation record ({name, ram_mb, compute_units}).
-
-    Raises ValueError for a missing or mistyped field, or a CUDA name the
-    driver could not address.
-    """
-    if not isinstance(record, dict):
-        raise ValueError("allocation record is not an object")
-    name = record.get("name")
-    ram_mb = record.get("ram_mb")
-    compute_units = record.get("compute_units")
-    if not isinstance(name, str) or type(ram_mb) is not int or type(compute_units) is not int:
-        raise ValueError(f"malformed allocation record {record!r}")
-    if name.partition(":")[0] == "cuda":
-        cuda_uuid(name)
-    return DeviceAllocation(name=name, ram_mb=ram_mb, compute_units=compute_units)
+    """Parse generic flat claims; device names are opaque lease identities."""
+    return protocol._allocation_from_wire(record)
 
 
 def _parse_inherited_grants(grants_json: str | None) -> list[DeviceAllocation]:
@@ -621,7 +641,7 @@ def _parse_inherited_grants(grants_json: str | None) -> list[DeviceAllocation]:
         if not isinstance(grants, list):
             raise ValueError("grant metadata is not a list")
         return [_granted_allocation(grant) for grant in grants]
-    except (RecursionError, ValueError) as exc:
+    except (KeyError, TypeError, RecursionError, ValueError) as exc:
         raise ReservationError("RESERVED_GRANTED_ALLOCATIONS contains invalid grant metadata") from exc
 
 
@@ -668,8 +688,8 @@ class Request:
 
     Usage:
         checkpoint, lora = Request(
-            Reservation("checkpoint", DeviceConstraint("cuda", ram_mb=8192)),
-            Reservation("lora",       DeviceConstraint("cuda", ram_mb=2048)),
+            Reservation("checkpoint", DeviceConstraint(type="cuda", ram=8192)),
+            Reservation("lora",       DeviceConstraint(type="cuda", ram=2048)),
         ).acquire()
     """
 
@@ -699,7 +719,7 @@ class Request:
         socket_path = _get_socket_override(self._socket_path)
 
         status = _query_status(socket_path)
-        req = self._solve(status["devices"])
+        req = self._solve(status)
 
         num = len(self._reservations)
         resp, fds = _send_reserve(socket_path, req, num_reservations=num)
@@ -726,11 +746,11 @@ class Request:
 
         return tuple(result)
 
-    def _solve(self, devices: list[dict]) -> ReserveRequest:
+    def _solve(self, status: dict) -> ReserveRequest:
         # All reservations share the same solver (from the first one, or default).
         solver = self._reservations[0]._solver if self._reservations else ConsolidateSolver()
         specs = [(r.label, r._constraints) for r in self._reservations]
         try:
-            return solver.solve(specs, devices)
+            return solver.solve(specs, status)
         except ValueError as exc:
             raise ReservationError(str(exc)) from exc

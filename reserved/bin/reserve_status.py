@@ -36,11 +36,12 @@ def _format_human(status: dict) -> str:
     lines: list[str] = []
     lines.append("Devices:")
     for d in status.get("devices", []):
-        ram_str = f"available: {d['available_ram_mb']:>6}/{d['ram_mb']} MB"
-        cu = d.get("compute_units", 0)
-        avail_cu = d.get("available_compute_units", 0)
-        cu_str = f"  {avail_cu}/{cu} compute" if cu else ""
-        lines.append(f"  {d['name']:<10}  {d['type']:<6}  {ram_str}{cu_str}")
+        resources = "  ".join(
+            f"{key}={d['available'][key]}/{total}"
+            for key, total in sorted(d["capacity"].items())
+        )
+        metadata = "  ".join(f"{key}={value}" for key, value in sorted(d["metadata"].items()))
+        lines.append(f"  {d['name']}  {metadata}  available: {resources}")
 
     lines.append("")
     lines.append("Reservations:")
@@ -54,8 +55,8 @@ def _format_human(status: dict) -> str:
             age_str = f"{age // 60}m{age % 60}s"
             lines.append(f"  {r['id']}  label={r['label']}  age={age_str}")
             for s in r.get("allocations", []):
-                cu_str = f"  {s['compute_units']} compute" if s.get("compute_units") else ""
-                lines.append(f"    {s['name']}  {s['ram_mb']} MB{cu_str}")
+                resources = "  ".join(f"{key}={value}" for key, value in sorted(s.items()) if key != "name")
+                lines.append(f"    {s['name']}  {resources}")
     return "\n".join(lines)
 
 

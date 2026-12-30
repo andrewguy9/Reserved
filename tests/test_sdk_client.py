@@ -3,27 +3,50 @@ Invariant-focused tests for SDK client helpers and lease semantics.
 """
 
 import json
+import array
 import os
 import socket
 import sys
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from reserved.core import DeviceAllocation
-from reserved.sdk.client import DeviceConstraint, Reservation, _connect, _python_environment, torch_device
+from reserved.sdk.client import Reservation, _connect, _python_environment, cuda_uuid, torch_device
 from reserved.sdk.errors import DaemonNotRunningError, ReservationError, ReservationExpiredError
 import reserved.sdk.client as client_module
 from tests.cuda_support import cuda_name, fake_torch
+from reserved import core, protocol
 
 CUDA0, CUDA1, CUDA2, CUDA5 = (cuda_name(n) for n in (0, 1, 2, 5))
 
 
-@pytest.mark.parametrize("field", ["ram_mb", "compute_units"])
-@pytest.mark.parametrize("value", ["all", "**", "100%", "123", -1, True, 1.5, None])
-def test_device_constraint_rejects_invalid_resource_amounts(field, value):
-    with pytest.raises(ValueError, match=rf"{field} must be a non-negative integer or '\*'"):
-        DeviceConstraint("cuda", **{field: value})
+@pytest.mark.parametrize("payload", [
+    {"ok": True, "reservations": [{"reservation_id": "bad", "allocations": [{"name": "api", "concurrency": -1}]}]},
+    {"ok": True, "reservations": []},
+])
+def test_invalid_grant_closes_received_descriptor_with_a_partial_response(monkeypatch, payload):
+    transport, server = socket.socketpair()
+    offered, watch = socket.socketpair()
+    with transport, server, offered, watch, ThreadPoolExecutor(max_workers=1) as pool:
+        transport.settimeout(2)
+        server.settimeout(2)
+        watch.settimeout(2)
+        monkeypatch.setattr(client_module, "_connect", lambda _: transport)
+
+        def respond():
+            assert server.recv(4096).endswith(b"\n")
+            encoded = protocol.encode(payload)
+            server.sendmsg([encoded[:1]], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [offered.fileno()]))])
+            offered.close()
+            server.sendall(encoded[1:])
+
+        response = pool.submit(respond)
+        with pytest.raises(ReservationError, match="invalid grant"):
+            client_module._send_reserve("unused", core.ReserveRequest(()), 1)
+        response.result(timeout=2)
+        assert watch.recv(1) == b""  # The rejected received copy was closed too.
 
 
 def test_connect_translates_missing_socket_to_domain_error(monkeypatch):
@@ -98,14 +121,6 @@ def test_reservation_rejects_arguments_that_are_not_constraints():
         Reservation("job", DeviceAllocation("cpu", ram_mb=1024))
 
 
-def test_device_constraint_copies_extra_fields():
-    fields = {"rma": "512"}
-    constraint = client_module.DeviceConstraint("cpu", extra_fields=fields)
-    fields["rma"] = "1024"
-
-    assert constraint.extra_fields == {"rma": "512"}
-
-
 def test_reservation_release_closes_lease_socket_and_is_idempotent():
     client_sock, daemon_sock = socket.socketpair()
     try:
@@ -173,10 +188,10 @@ def test_child_env_describes_the_lease_without_mutating_the_base_env():
     assert env["RESERVED_DEVICES"] == f"cpu:batch,worker,{CUDA2},{CUDA2},metal:0,{CUDA5}"
     assert env["CUDA_VISIBLE_DEVICES"] == f"{CUDA2.partition(':')[2]},{CUDA5.partition(':')[2]}"
     assert json.loads(env["RESERVED_GRANTED_ALLOCATIONS"]) == [
-        {"name": "cpu:batch,worker", "ram_mb": 1024, "compute_units": 0},
-        {"name": CUDA2, "ram_mb": 4096, "compute_units": 0},
-        {"name": CUDA2, "ram_mb": 2048, "compute_units": 0},
-        {"name": "metal:0", "ram_mb": 512, "compute_units": 0},
+        {"name": "cpu:batch,worker", "ram_mb": 1024},
+        {"name": CUDA2, "ram_mb": 4096},
+        {"name": CUDA2, "ram_mb": 2048},
+        {"name": "metal:0", "ram_mb": 512},
         {"name": CUDA5, "ram_mb": 4096, "compute_units": 7},
     ]
 
@@ -244,3 +259,27 @@ def test_python_environment_without_a_base_path_uses_only_the_worker_bin():
 def test_popen_python_requires_a_held_lease_before_touching_the_filesystem(tmp_path):
     with pytest.raises(ReservationExpiredError, match="not acquired"):
         Reservation("job").popen_python(tmp_path, "model_worker")
+
+
+class TestCudaUuid:
+    def test_returns_the_gpu_uuid_token(self):
+        assert cuda_uuid("cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789") == (
+            "GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+        )
+
+    def test_rejects_non_cuda_names(self):
+        for name in ("cpu", "metal:0", "GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789"):
+            with pytest.raises(ValueError, match="invalid CUDA device name"):
+                cuda_uuid(name)
+
+    @pytest.mark.parametrize("name", [
+        "cuda:0", "cuda:gpu", "cuda:GPU-",
+        "cuda:GPU-0A1B2C3D-4E5F-6789-ABCD-EF0123456789",
+        "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef012345678",
+        "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789:0",
+        "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456789\n",
+        "cuda:MIG-0a1b2c3d-4e5f-6789-abcd-ef0123456789",
+    ])
+    def test_hardware_address_validation_stays_in_the_adapter(self, name):
+        with pytest.raises(ValueError, match="invalid CUDA device name"):
+            cuda_uuid(name)

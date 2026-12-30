@@ -37,17 +37,22 @@ reserved-generate-config > /tmp/reserved-cuda.json
 
 `reserved-generate-config` detects NVIDIA GPUs through torch and reads each card's GPU UUID, total memory, and
 streaming multiprocessor count from torch's device properties. It names the
-devices `cuda:GPU-<uuid>`, sets `ram_mb` to the card's memory in MiB, and sets
-`compute_units` to its multiprocessor count (84 on an RTX A6000). A UUID names
+devices `cuda:GPU-<uuid>`, sets `ram` to the card's memory in MiB, and sets
+`sms` to its multiprocessor count (84 on an RTX A6000). A UUID names
 one specific card, so no device-ordering setting is needed. Pass
 `--gpu-ram-fraction 0.9` to commit only part of each card's memory; budgets are
 entries in the reservation ledger and should reflect the memory you can commit
 to participating workloads. Use the generated names in the `reserve` commands
 below.
 
-The generator also adds a `cpu` device with logical cores as `compute_units`
-and 80% of total system RAM as `ram_mb`. Pass `--cpu-ram-fraction 0.75` to use
+The generator also adds a `cpu` device with logical hardware threads as `threads`
+and 80% of total system RAM as `ram`. Pass `--cpu-ram-fraction 0.75` to use
 75% of system RAM instead; this does not change CUDA memory budgets.
+
+Metal devices are configured manually. [m2_mac.json](m2_mac.json) uses a sample
+38-core M2 Max GPU budget, matching [Apple's specifications](https://support.apple.com/en-us/111835).
+Adjust `cores` and `ram` for your machine. `metal_job.py` requests `cores="*"`
+to reserve that device's full configured core budget.
 
 In the first terminal, start a demo daemon. Use [cuda.json](cuda.json) for one
 card or substitute [cuda_dual.json](cuda_dual.json) for two cards. Stop the demo
@@ -114,3 +119,20 @@ While it is waiting, inspect the held reservation:
 ```bash
 reserve-status
 ```
+
+## Open vocabulary experiment
+
+[open_vocabulary.json](open_vocabulary.json) configures a service with string
+`model` metadata and a `concurrency` counter. No GPU or actual service is
+needed to exercise its cooperative accounting:
+
+```bash
+reserved --config examples/open_vocabulary.json --socket /tmp/reserved-vocabulary.sock
+# In another terminal:
+reserve --socket /tmp/reserved-vocabulary.sock first type=service,model=example,concurrency=1 -- sleep 30
+# Each process above holds one of two slots. A third simultaneous claim fails.
+reserve-status --socket /tmp/reserved-vocabulary.sock
+```
+
+Stop the demo daemon after testing. The counter bounds only cooperating
+callers; Reserved does not contact or enforce access to the service.

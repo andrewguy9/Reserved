@@ -8,41 +8,92 @@ and returns a new Ledger plus a result object.
 
 from __future__ import annotations
 
-import re
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 
 # ---------------------------------------------------------------------------
 # Ledger types
 # ---------------------------------------------------------------------------
 
+def _name(value: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError("names must be non-empty strings")
+    return value
+
+
+def resource_map(values: Mapping[str, int]) -> Mapping[str, int]:
+    """Validate counters and take an immutable snapshot of caller-owned values."""
+    if not isinstance(values, Mapping):
+        raise ValueError("resources must be a mapping")
+    for key, value in values.items():
+        _name(key)
+        if key == "name" or type(value) is not int or value < 0:
+            raise ValueError(f"resource {key!r} must be a non-negative integer")
+    return MappingProxyType(dict(values))
+
+
+def metadata_map(values: Mapping[str, str]) -> Mapping[str, str]:
+    if not isinstance(values, Mapping):
+        raise ValueError("metadata must be a mapping")
+    for key, value in values.items():
+        _name(key)
+        if key == "name" or not isinstance(value, str):
+            raise ValueError(f"metadata {key!r} must be a string")
+    return MappingProxyType(dict(values))
+
+
+def split_attributes(values: Mapping[str, str | int]) -> tuple[Mapping[str, str], Mapping[str, int]]:
+    """Partition flat attributes: strings are facts, integers are counters."""
+    if not isinstance(values, Mapping):
+        raise ValueError("attributes must be a mapping")
+    metadata = {k: v for k, v in values.items() if isinstance(v, str)}
+    resources = {k: v for k, v in values.items() if not isinstance(v, str)}
+    return metadata_map(metadata), resource_map(resources)
+
+
+def validate_resource_claim(resources: Mapping[str, int]) -> None:
+    """Require valid counters and at least one positive claim per allocation."""
+    resource_map(resources)
+    if not any(amount > 0 for amount in resources.values()):
+        raise ValueError("device allocation must claim positive resources")
+
+
 @dataclass(frozen=True)
 class Device:
-    name: str  # Physical device name.
-    type: str
-    ram_mb: int
-    compute_units: int
+    name: str
+    metadata: Mapping[str, str]
+    capacity: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        _name(self.name)
+        object.__setattr__(self, "metadata", metadata_map(self.metadata))
+        object.__setattr__(self, "capacity", resource_map(self.capacity))
+        if self.metadata.keys() & self.capacity.keys():
+            raise ValueError("metadata and resource keys must be disjoint")
 
 
 @dataclass(frozen=True)
 class DeviceAvailability:
     device: Device
-    available_ram_mb: int
-    available_compute_units: int
+    available: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "available", resource_map(self.available))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class DeviceAllocation:
-    """An explicit device allocation: this device, these resources.
+    """One explicit device and its claims; the grant echoes this record."""
+    name: str
+    resources: Mapping[str, int]
 
-    Clients send it in a reserve request, and a successful grant returns the
-    same record for each allocation it holds.
-    """
-    name: str          # physical device name, e.g. "cuda:GPU-0a1b2c3d-4e5f-6789-abcd-ef0123456782" or "cpu"
-    ram_mb: int = 0
-    compute_units: int = 0
+    def __init__(self, name: str, **resources: int) -> None:
+        object.__setattr__(self, "name", _name(name))
+        object.__setattr__(self, "resources", resource_map(resources))
 
 
 @dataclass(frozen=True)
@@ -101,16 +152,6 @@ GrantResult = GrantSuccess | GrantFailure
 
 
 @dataclass(frozen=True)
-class DeviceStatus:
-    name: str  # Physical device name.
-    type: str
-    ram_mb: int
-    available_ram_mb: int
-    compute_units: int
-    available_compute_units: int
-
-
-@dataclass(frozen=True)
 class ReservationStatus:
     id: str
     label: str
@@ -120,7 +161,7 @@ class ReservationStatus:
 
 @dataclass(frozen=True)
 class StatusResult:
-    devices: tuple[DeviceStatus, ...]
+    devices: tuple[DeviceAvailability, ...]
     reservations: tuple[ReservationStatus, ...]
 
 
@@ -128,71 +169,28 @@ class StatusResult:
 # Functions
 # ---------------------------------------------------------------------------
 
-_CUDA_UUID = re.compile(
-    r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
-)
-
-
-def cuda_uuid(name: str) -> str:
-    """Return the GPU UUID encoded in a ``cuda:GPU-<uuid>`` device name.
-
-    The UUID is the device's only identity. It is what ``nvidia-smi -L``
-    prints, what ``CUDA_VISIBLE_DEVICES`` accepts, and what torch reports for
-    each visible device, so no enumeration order is involved anywhere. The hex
-    digits must be lowercase, exactly as the driver prints them. Raises
-    ValueError for any other name, including non-CUDA names.
-    """
-    kind, sep, uuid_text = name.partition(":")
-    if kind != "cuda" or not sep or not _CUDA_UUID.match(uuid_text):
-        raise ValueError(
-            f"invalid CUDA device name {name!r}: must be 'cuda:GPU-<uuid>' "
-            "with the lowercase UUID printed by 'nvidia-smi -L'"
-        )
-    return uuid_text
-
-
-def _validate_device_name(name: str, device_type: str) -> None:
-    """Raise ValueError if a device name is invalid for its type."""
-    if device_type == "cuda":
-        cuda_uuid(name)
-
-
 def load_ledger(config: dict) -> Ledger:
     """Build an initial Ledger from a config dict (parsed from reserved.json)."""
+    if not isinstance(config, dict) or not isinstance(config.get("devices", []), list):
+        raise ValueError("config must contain a devices array")
     devices = []
-    for d in config.get("devices", []):
-        name = d["name"]
-        device_type = d["type"]
-        _validate_device_name(name, device_type)
-        dev = Device(
-            name=name,
-            type=device_type,
-            ram_mb=d.get("ram_mb", 0),
-            compute_units=d.get("compute_units", 0),
-        )
-        devices.append(DeviceAvailability(
-            device=dev,
-            available_ram_mb=dev.ram_mb,
-            available_compute_units=dev.compute_units,
-        ))
-    return Ledger(
-        availability=tuple(devices),
-        reservations=(),
-    )
+    names = set()
+    for record in config.get("devices", []):
+        if not isinstance(record, dict):
+            raise ValueError("each device must be an object")
+        name = _name(record.get("name"))
+        if name in names:
+            raise ValueError(f"duplicate device name: {name!r}")
+        names.add(name)
+        metadata, capacity = split_attributes({k: v for k, v in record.items() if k != "name"})
+        device = Device(name, metadata, capacity)
+        devices.append(DeviceAvailability(device, capacity))
+    return Ledger(availability=tuple(devices), reservations=())
 
 
 def _availability_index(ledger: Ledger) -> dict[str, int]:
     """Return a name→index map for the availability tuple."""
     return {da.device.name: i for i, da in enumerate(ledger.availability)}
-
-
-def validate_resource_claim(ram_mb: int, compute_units: int) -> None:
-    """Require nonnegative integer budgets with at least one positive claim."""
-    for field, value in (("ram_mb", ram_mb), ("compute_units", compute_units)):
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise ValueError(f"{field} must be a nonnegative integer")
-    if ram_mb == 0 and compute_units == 0:
-        raise ValueError("device allocation must claim positive ram_mb or compute_units")
 
 
 def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]:
@@ -207,7 +205,6 @@ def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]
 
     # Collect all allocations across all reservations for atomic checking.
     # We'll simulate the subtraction in avail[] and roll back on failure.
-    saved = {}  # name → original DeviceAvailability
 
     def _fail(reason: str) -> tuple[Ledger, GrantResult]:
         return ledger, GrantFailure(error=reason)
@@ -218,31 +215,23 @@ def grant(ledger: Ledger, request: ReserveRequest) -> tuple[Ledger, GrantResult]
             if allocation.name not in idx:
                 return _fail(f"unknown device: {allocation.name!r}")
             try:
-                validate_resource_claim(allocation.ram_mb, allocation.compute_units)
+                validate_resource_claim(allocation.resources)
             except ValueError as exc:
-                return _fail(
-                    f"invalid allocation on {allocation.name!r} "
-                    f"for reservation {res_req.label!r}: {exc}"
-                )
+                return _fail(f"invalid allocation on {allocation.name!r} "
+                             f"for reservation {res_req.label!r}: {exc}")
             i = idx[allocation.name]
             da = avail[i]
-            if allocation.name not in saved:
-                saved[allocation.name] = ledger.availability[i]
-            if da.available_ram_mb < allocation.ram_mb:
-                return _fail(
-                    f"insufficient RAM on {allocation.name!r}: "
-                    f"need {allocation.ram_mb} MB, have {da.available_ram_mb} MB"
-                )
-            if da.available_compute_units < allocation.compute_units:
-                return _fail(
-                    f"insufficient compute_units on {allocation.name!r}: "
-                    f"need {allocation.compute_units}, have {da.available_compute_units}"
-                )
-            avail[i] = DeviceAvailability(
-                device=da.device,
-                available_ram_mb=da.available_ram_mb - allocation.ram_mb,
-                available_compute_units=da.available_compute_units - allocation.compute_units,
-            )
+            available = dict(da.available)
+            for key, amount in allocation.resources.items():
+                if key not in available:
+                    return _fail(f"unknown resource {key!r} on {allocation.name!r}")
+                if available[key] < amount:
+                    return _fail(
+                        f"insufficient {key} on {allocation.name!r}: "
+                        f"need {amount}, have {available[key]}"
+                    )
+                available[key] -= amount
+            avail[i] = DeviceAvailability(da.device, available)
 
     # Pass 2: build granted reservations.
     now = time.time()
@@ -299,11 +288,10 @@ def release(ledger: Ledger, reservation_id: str) -> Ledger:
             continue
         i = idx[claimed.name]
         da = avail[i]
-        avail[i] = DeviceAvailability(
-            device=da.device,
-            available_ram_mb=da.available_ram_mb + claimed.ram_mb,
-            available_compute_units=da.available_compute_units + claimed.compute_units,
-        )
+        available = dict(da.available)
+        for key, amount in claimed.resources.items():
+            available[key] += amount
+        avail[i] = DeviceAvailability(da.device, available)
 
     return Ledger(
         availability=tuple(avail),
@@ -313,17 +301,6 @@ def release(ledger: Ledger, reservation_id: str) -> Ledger:
 
 def status(ledger: Ledger) -> StatusResult:
     """Return a snapshot of device availability and active reservations."""
-    devices = tuple(
-        DeviceStatus(
-            name=da.device.name,
-            type=da.device.type,
-            ram_mb=da.device.ram_mb,
-            available_ram_mb=da.available_ram_mb,
-            compute_units=da.device.compute_units,
-            available_compute_units=da.available_compute_units,
-        )
-        for da in ledger.availability
-    )
     reservations = tuple(
         ReservationStatus(
             id=ar.reservation_id,
@@ -333,4 +310,4 @@ def status(ledger: Ledger) -> StatusResult:
         )
         for ar in ledger.reservations
     )
-    return StatusResult(devices=devices, reservations=reservations)
+    return StatusResult(devices=ledger.availability, reservations=reservations)

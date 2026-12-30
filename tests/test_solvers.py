@@ -1,418 +1,352 @@
-"""
-Tests for reserved/sdk/solvers.py — constraint solvers.
-"""
+"""Placement policy counts device identities; resource values only establish fit."""
 
 from copy import deepcopy
+from itertools import product
 
 import pytest
 
-from reserved.core import DeviceAllocation
+from reserved import core, protocol
+from reserved.core import DeviceAllocation, ReservationRequest, ReserveRequest
 from reserved.sdk.client import DeviceConstraint
 from reserved.sdk.solvers import ConsolidateSolver, SpreadSolver
 
 
-DEVICES = [
-    {
-        "name": "cuda:GPU-00000000-0000-0000-0000-000000000000",
-        "type": "cuda",
-        "ram_mb": 24576,
-        "available_ram_mb": 24576,
-        "compute_units": 100,
-        "available_compute_units": 100,
-    },
-    {
-        "name": "cuda:GPU-00000000-0000-0000-0000-000000000001",
-        "type": "cuda",
-        "ram_mb": 24576,
-        "available_ram_mb": 8192,  # already partially used
-        "compute_units": 100,
-        "available_compute_units": 60,
-    },
-    {
-        "name": "cuda:GPU-00000000-0000-0000-0000-000000000002",
-        "type": "cuda",
-        "ram_mb": 49152,
-        "available_ram_mb": 49152,
-        "compute_units": 100,
-        "available_compute_units": 100,
-    },
-    {
-        "name": "cpu",
-        "type": "cpu",
-        "ram_mb": 65536,
-        "available_ram_mb": 65536,
-        "compute_units": 0,
-        "available_compute_units": 0,
-    },
-]
+def device(name, slots, **metadata):
+    return {"name": name, "metadata": metadata,
+            "capacity": {"slots": slots}, "available": {"slots": slots}}
 
 
-@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
-@pytest.mark.parametrize("value", ["512", "0", ""])
-def test_unknown_fields_make_the_whole_request_unsatisfiable(solver, value):
-    devices = deepcopy(DEVICES)
-    constraints = [
-        DeviceConstraint("cpu", ram_mb=256),
-        DeviceConstraint("cpu", ram_mb=128, extra_fields={"rma": value}),
-    ]
-    original_constraints = deepcopy(constraints)
-
-    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
-        solver.solve([("job", constraints)], devices)
-
-    assert devices == DEVICES
-    assert constraints == original_constraints
+def names(request):
+    return [[allocation.name for allocation in reservation.allocations]
+            for reservation in request.reservations]
 
 
-@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
-@pytest.mark.parametrize("fields", [
-    {}, {"type": "cuda"}, {"type": "metal"}, {"type": "cpu"},
-    {"name": DEVICES[0]["name"]},
-    {"type": "cuda", "ram_mb": 0, "compute_units": 0},
+SOLVERS = [ConsolidateSolver(), SpreadSolver()]
+
+
+def snapshot(devices, active=()):
+    return {"devices": devices, "reservations": list(active)}
+
+
+def active(*device_names):
+    return {"id": "existing", "label": "same-label", "created_at": 0,
+            "allocations": [{"name": name} for name in device_names]}
+
+
+@pytest.mark.parametrize("solver, expected", [
+    (ConsolidateSolver(), "a"), (SpreadSolver(), "b"),
 ])
-def test_device_constraint_without_resources_is_rejected(solver, fields):
-    devices = deepcopy(DEVICES)
-    with pytest.raises(ValueError, match="must claim positive") as error:
-        solver.solve([("job", [DeviceConstraint(**fields)])], devices)
-    assert "job" in str(error.value)
-    assert devices == DEVICES
+def test_sequential_jobs_use_existing_machine_reservations(solver, expected):
+    ledger = core.load_ledger({"devices": [
+        {"name": "a", "type": "worker", "slots": 100},
+        {"name": "b", "type": "worker", "slots": 100},
+    ]})
+    empty = protocol.decode(protocol.status_result_to_wire(core.status(ledger)))
+    first = solver.solve([("job-a", [DeviceConstraint(type="worker", slots=10)])], empty)
+    assert names(first) == [["a"]]
+    held, grant = core.grant(ledger, first)
+    assert grant.ok
+    status = protocol.decode(protocol.status_result_to_wire(core.status(held)))
+    original = deepcopy(status)
+
+    second = solver.solve([("job-b", [DeviceConstraint(type="worker", slots=20)])], status)
+
+    assert names(second) == [[expected]]
+    assert status == original
+    assert status["devices"][0]["available"] == {"slots": 90}
 
 
-@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
-@pytest.mark.parametrize("ram_mb,compute_units", [(1, 0), (0, 1), (1, 1)])
-def test_either_resource_is_sufficient(solver, ram_mb, compute_units):
-    devices = deepcopy(DEVICES)
-    name = DEVICES[0]["name"]
-    constraint = DeviceConstraint(name=name, ram_mb=ram_mb, compute_units=compute_units)
-    req = solver.solve([("job", [constraint])], devices)
-    assert req.reservations[0].allocations == (
-        DeviceAllocation(name, ram_mb, compute_units),
-    )
-    assert devices == DEVICES
+def test_consolidate_prefers_an_occupied_device_after_an_idle_device():
+    status = snapshot([device("idle", 100), device("occupied", 100)], [active("occupied")])
+
+    result = ConsolidateSolver().solve([("new", [DeviceConstraint(slots=20)])], status)
+
+    assert names(result) == [["occupied"]]
 
 
-@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
-@pytest.mark.parametrize("separate_reservations", [False, True])
-def test_positive_claim_does_not_allow_another_empty_claim(solver, separate_reservations):
-    positive = DeviceConstraint("cuda", ram_mb=1)
-    empty = DeviceConstraint(name="cpu")
-    specs = [("job", [positive, empty])]
-    if separate_reservations:
-        specs = [("first", [positive]), ("job", [empty])]
-    devices = deepcopy(DEVICES)
-    with pytest.raises(ValueError, match="must claim positive"):
-        solver.solve(specs, devices)
-    assert devices == DEVICES
+def test_spread_counts_reservations_instead_of_claims_or_resource_amounts():
+    devices = [device("more-jobs", 100), device("fewer-jobs", 100)]
+    devices[0]["available"]["slots"] = 80
+    devices[1]["available"]["slots"] = 10
+    status = snapshot(devices, [
+        active("more-jobs"), active("more-jobs"),
+        active("fewer-jobs", "fewer-jobs", "fewer-jobs"), active(),
+    ])
+
+    result = SpreadSolver().solve([("new", [DeviceConstraint(slots=10)])], status)
+
+    # Three allocations of one old reservation count once. Duplicate labels
+    # do not combine distinct old reservations. Zero-resource leases count too.
+    assert names(result) == [["fewer-jobs"]]
 
 
-@pytest.mark.parametrize("solver", [ConsolidateSolver(), SpreadSolver()])
-def test_reservation_without_devices_remains_valid(solver):
-    req = solver.solve([("marker", [])], [])
-    assert req.reservations[0].allocations == ()
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_existing_claims_are_not_subtracted_twice(solver):
+    devices = [device("only", 100)]
+    devices[0]["available"]["slots"] = 20
+    existing = active("only")
+    existing["allocations"][0]["slots"] = 80
+
+    result = solver.solve([("new", [DeviceConstraint(slots=20)])], snapshot(devices, [existing]))
+
+    assert names(result) == [["only"]]
 
 
-class TestConsolidateSolver:
-    def _solve(self, specs):
-        return ConsolidateSolver().solve(specs, DEVICES)
-
-    def test_single_cuda_constraint(self):
-        req = self._solve([("train", [DeviceConstraint("cuda", ram_mb=1)])])
-        assert len(req.reservations) == 1
-        assert req.reservations[0].allocations[0].name.startswith("cuda:")
-
-    def test_consolidate_picks_most_full_device(self):
-        """ConsolidateSolver should prefer cuda:GPU-00000000-0000-0000-0000-000000000001 (less available) over cuda:GPU-00000000-0000-0000-0000-000000000000."""
-        req = self._solve([("train", [DeviceConstraint("cuda", ram_mb=4096)])])
-        # cuda:GPU-00000000-0000-0000-0000-000000000001 has 8192 available; cuda:GPU-00000000-0000-0000-0000-000000000000 has 24576; cuda:GPU-00000000-0000-0000-0000-000000000002 has 49152.
-        # Consolidate picks least available RAM that still fits → cuda:GPU-00000000-0000-0000-0000-000000000001 (8192).
-        assert req.reservations[0].allocations[0].name == "cuda:GPU-00000000-0000-0000-0000-000000000001"
-
-    def test_type_filter_cpu(self):
-        req = self._solve([("job", [DeviceConstraint("cpu", ram_mb=1)])])
-        assert req.reservations[0].allocations[0].name == "cpu"
-
-    def test_ram_filter_excludes_small(self):
-        # Request more than cuda:GPU-00000000-0000-0000-0000-000000000001 has available (8192 MB).
-        req = self._solve([("job", [DeviceConstraint("cuda", ram_mb=10000)])])
-        # cuda:GPU-00000000-0000-0000-0000-000000000001 is excluded; should pick cuda:GPU-00000000-0000-0000-0000-000000000000 (24576) or cuda:GPU-00000000-0000-0000-0000-000000000002 (49152).
-        # Consolidate picks least available that still fits → cuda:GPU-00000000-0000-0000-0000-000000000000 (24576).
-        chosen = req.reservations[0].allocations[0].name
-        assert chosen in ("cuda:GPU-00000000-0000-0000-0000-000000000000", "cuda:GPU-00000000-0000-0000-0000-000000000002")
-        assert chosen != "cuda:GPU-00000000-0000-0000-0000-000000000001"
-
-    def test_name_pins_the_device(self):
-        name = "cuda:GPU-00000000-0000-0000-0000-000000000002"
-        req = self._solve([("job", [DeviceConstraint(name=name, ram_mb=4096)])])
-        assert req.reservations[0].allocations[0].name == name
-        assert req.reservations[0].allocations[0].ram_mb == 4096
-
-    def test_name_with_mismatched_type_raises(self):
-        name = "cuda:GPU-00000000-0000-0000-0000-000000000002"
-        with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint("cpu", name=name, ram_mb=1)])])
-
-    def test_name_with_insufficient_capacity_raises(self):
-        name = "cuda:GPU-00000000-0000-0000-0000-000000000001"  # 8192 MB available
-        with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint(name=name, ram_mb=8193)])])
-
-    def test_repeated_name_claims_accumulate_within_a_request(self):
-        name = "cuda:GPU-00000000-0000-0000-0000-000000000001"  # 8192 MB available
-        req = self._solve([("job", [
-            DeviceConstraint(name=name, ram_mb=4096), DeviceConstraint(name=name, ram_mb=4096),
-        ])])
-        assert [a.name for a in req.reservations[0].allocations] == [name, name]
-        with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [
-                DeviceConstraint(name=name, ram_mb=4096), DeviceConstraint(name=name, ram_mb=4097),
-            ])])
-
-    def test_no_matching_device_raises(self):
-        with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint("tpu", ram_mb=1)])])
-
-    def test_two_allocations_consolidated(self):
-        """Two constraints should both be assigned, consuming simulated capacity."""
-        req = self._solve([("job", [
-            DeviceConstraint("cuda", ram_mb=4096),
-            DeviceConstraint("cuda", ram_mb=4096),
-        ])])
-        allocations = req.reservations[0].allocations
-        assert len(allocations) == 2
-
-    def test_multi_reservation_separate_labels(self):
-        req = self._solve([
-            ("r1", [DeviceConstraint("cuda", ram_mb=1)]),
-            ("r2", [DeviceConstraint("cuda", ram_mb=1)]),
-        ])
-        assert len(req.reservations) == 2
-        assert req.reservations[0].label == "r1"
-        assert req.reservations[1].label == "r2"
-
-    def test_ram_subtracted_across_reservations(self):
-        """Simulated availability should decrease between reservation solve steps."""
-        # Use a small DEVICES list to force re-use detection.
-        devices = [
-            {"name": "cuda:GPU-00000000-0000-0000-0000-000000000000", "type": "cuda",
-             "ram_mb": 8192, "available_ram_mb": 8192,
-             "compute_units": 100, "available_compute_units": 100},
-        ]
-        # Request two reservations each wanting 5000 MB — only one can fit.
-        with pytest.raises(ValueError, match="no device"):
-            ConsolidateSolver().solve([
-                ("r1", [DeviceConstraint("cuda", ram_mb=5000)]),
-                ("r2", [DeviceConstraint("cuda", ram_mb=5000)]),
-            ], devices)
+def test_spread_avoids_all_devices_touched_by_an_existing_reservation():
+    status = snapshot([device("a", 10), device("b", 10), device("idle", 10)],
+                      [active("a", "b", "a")])
+    result = SpreadSolver().solve([
+        ("new", [DeviceConstraint(slots=1), DeviceConstraint(slots=1)]),
+    ], status)
+    assert names(result) == [["idle", "idle"]]
 
 
-class TestSpreadSolver:
-    def _solve(self, specs):
-        return SpreadSolver().solve(specs, DEVICES)
-
-    def test_spread_picks_most_empty_device(self):
-        """SpreadSolver should prefer cuda:GPU-00000000-0000-0000-0000-000000000002 (most available RAM) over cuda:GPU-00000000-0000-0000-0000-000000000000."""
-        req = self._solve([("train", [DeviceConstraint("cuda", ram_mb=4096)])])
-        # cuda:GPU-00000000-0000-0000-0000-000000000002 has 49152 available — most empty.
-        assert req.reservations[0].allocations[0].name == "cuda:GPU-00000000-0000-0000-0000-000000000002"
-
-    def test_spread_distributes_two_allocations(self):
-        """SpreadSolver should distribute onto different devices when capacity forces it."""
-        # Use a tight device list so the second allocation is forced onto a different device.
-        devices_tight = [
-            {
-                "name": "cuda:GPU-00000000-0000-0000-0000-000000000000", "type": "cuda",
-                "ram_mb": 8192, "available_ram_mb": 8192,
-                "compute_units": 100, "available_compute_units": 100,
-            },
-            {
-                "name": "cuda:GPU-00000000-0000-0000-0000-000000000001", "type": "cuda",
-                "ram_mb": 8192, "available_ram_mb": 8192,
-                "compute_units": 100, "available_compute_units": 100,
-            },
-        ]
-        # Request two allocations, each needing 6000 MB — only one fits per device.
-        req = SpreadSolver().solve([("job", [
-            DeviceConstraint("cuda", ram_mb=6000),
-            DeviceConstraint("cuda", ram_mb=6000),
-        ])], devices_tight)
-        allocations = req.reservations[0].allocations
-        assert len(allocations) == 2
-        # Both devices have equal available RAM before solving; after taking
-        # 6000 from cuda:GPU-00000000-0000-0000-0000-000000000000 (or whichever is picked first), the second must
-        # go to the other device because cuda:GPU-00000000-0000-0000-0000-000000000000 only has 2192 left.
-        names = [s.name for s in allocations]
-        assert names[0] != names[1]
-
-    def test_name_pins_the_device(self):
-        name = "cuda:GPU-00000000-0000-0000-0000-000000000001"
-        req = self._solve([("job", [DeviceConstraint(name=name, ram_mb=2048)])])
-        assert req.reservations[0].allocations[0].name == name
-
-    def test_no_matching_device_raises(self):
-        with pytest.raises(ValueError, match="no device"):
-            self._solve([("job", [DeviceConstraint("cuda", ram_mb=999999)])])
-
-    def test_type_none_matches_any(self):
-        """DeviceConstraint with type=None should match any device type."""
-        req = self._solve([("job", [DeviceConstraint(None, ram_mb=1)])])
-        assert req.reservations[0].allocations[0].name is not None
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_full_snapshot_is_required_instead_of_assuming_no_active_reservations(solver):
+    with pytest.raises(ValueError, match="snapshot"):
+        solver.solve([("new", [DeviceConstraint(slots=1)])], {"devices": [device("a", 10)]})
 
 
-@pytest.fixture(params=[ConsolidateSolver, SpreadSolver])
-def solver(request):
-    return request.param()
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_active_reservation_with_unknown_device_is_a_snapshot_error(solver):
+    with pytest.raises(ValueError, match="unknown device"):
+        solver.solve([("new", [DeviceConstraint(slots=1)])],
+                     snapshot([device("a", 10)], [active("missing")]))
 
 
-@pytest.mark.parametrize("unknown_value", ["512", "*"])
-def test_unknown_fields_make_a_wildcard_request_unsatisfiable(solver, unknown_value):
-    devices = deepcopy(DEVICES)
-    constraints = [
-        DeviceConstraint("cpu", ram_mb=256),
-        DeviceConstraint(
-            "cuda", ram_mb="*", compute_units="*", extra_fields={"rma": unknown_value},
-        ),
-    ]
-    original_constraints = deepcopy(constraints)
-
-    with pytest.raises(ValueError, match="no device satisfies constraint.*rma.*'job'"):
-        solver.solve([("job", constraints)], devices)
-
-    assert devices == DEVICES
-    assert constraints == original_constraints
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("existing", [None, {}, {"allocations": None},
+                                      {"allocations": [None]}, {"allocations": [{"name": 1}]}])
+def test_invalid_active_reservation_context_is_rejected(solver, existing):
+    with pytest.raises(ValueError, match="snapshot"):
+        solver.solve([("new", [DeviceConstraint(slots=1)])],
+                     snapshot([device("a", 10)], [existing]))
 
 
-def test_wildcards_resolve_each_candidates_totals_before_ranking(solver):
-    devices = [
-        dict(DEVICES[0], compute_units=12, available_compute_units=12),
-        DEVICES[1],  # The most occupied device cannot satisfy a full-capacity claim.
-        dict(DEVICES[2], compute_units=34, available_compute_units=34),
-    ]
-    original_devices = deepcopy(devices)
-    constraint = DeviceConstraint("cuda", ram_mb="*", compute_units="*")
-
-    req = solver.solve([("job", [constraint])], devices)
-
-    expected = (
-        DeviceAllocation(DEVICES[0]["name"], 24576, 12)
-        if isinstance(solver, ConsolidateSolver)
-        else DeviceAllocation(DEVICES[2]["name"], 49152, 34)
-    )
-    assert req.reservations[0].allocations == (expected,)
-    assert devices == original_devices
-    assert constraint == DeviceConstraint("cuda", ram_mb="*", compute_units="*")
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_duplicate_snapshot_device_names_are_rejected(solver):
+    with pytest.raises(ValueError, match="duplicate device"):
+        solver.solve([("new", [DeviceConstraint(slots=1)])],
+                     snapshot([device("a", 10), device("a", 10)]))
 
 
-@pytest.mark.parametrize("amounts, expected", [
-    ({"ram_mb": "*", "compute_units": "*"}, (24576, 100)),
-    ({"ram_mb": "*", "compute_units": 12}, (24576, 12)),
-    ({"ram_mb": 1234, "compute_units": "*"}, (1234, 100)),
-    ({"ram_mb": "*"}, (24576, 0)),
-    ({"compute_units": "*"}, (0, 100)),
-])
-def test_named_wildcards_and_numeric_or_omitted_amounts(solver, amounts, expected):
-    name = DEVICES[0]["name"]
-    constraint = DeviceConstraint(name=name, **amounts)
+def test_consolidate_minimizes_the_request_device_set():
+    request = ConsolidateSolver().solve([
+        ("pipeline", [DeviceConstraint(slots=4), DeviceConstraint(slots=6)]),
+    ], snapshot([device("small", 4), device("large", 10)]))
 
-    req = solver.solve([("job", [constraint])], DEVICES)
-
-    assert req.reservations[0].allocations == (DeviceAllocation(name, *expected),)
+    assert names(request) == [["large", "large"]]
 
 
-@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
-def test_wildcard_requires_total_capacity_even_when_some_capacity_is_free(solver, resource):
-    device = dict(DEVICES[0])
-    device[f"available_{resource}"] -= 1
-    original_device = dict(device)
-    constraint = DeviceConstraint(name=device["name"], **{resource: "*"})
+def test_consolidate_packs_across_reservation_boundaries():
+    request = ConsolidateSolver().solve([
+        ("first", [DeviceConstraint(slots=2)]),
+        ("second", [DeviceConstraint(slots=2)]),
+    ], snapshot([device("a", 10), device("b", 10)]))
 
-    with pytest.raises(ValueError, match="no device satisfies"):
-        solver.solve([("job", [constraint])], [device])
-
-    assert device == original_device
-    assert getattr(constraint, resource) == "*"
+    assert names(request) == [["a"], ["a"]]
 
 
-@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
-@pytest.mark.parametrize("amounts", [("*", "*"), (1, "*"), ("*", 1)])
-@pytest.mark.parametrize("separate_reservations", [False, True])
-def test_wildcards_account_for_other_claims_in_the_request(
-    solver, resource, amounts, separate_reservations,
-):
-    constraints = [
-        DeviceConstraint(name=DEVICES[0]["name"], **{resource: amount})
-        for amount in amounts
-    ]
-    specs = (
-        [("first", constraints[:1]), ("second", constraints[1:])]
-        if separate_reservations else [("job", constraints)]
-    )
-    original_devices = deepcopy(DEVICES)
+@pytest.mark.parametrize("capacities", [(100, 10), (10, 100)])
+def test_spread_keeps_whole_reservations_separate(capacities):
+    request = SpreadSolver().solve([
+        ("first", [DeviceConstraint(slots=1), DeviceConstraint(slots=1)]),
+        ("second", [DeviceConstraint(slots=1), DeviceConstraint(slots=1)]),
+    ], snapshot([device("a", capacities[0]), device("b", capacities[1])]))
 
-    with pytest.raises(ValueError, match="no device satisfies"):
-        solver.solve(specs, DEVICES)
-
-    assert DEVICES == original_devices
+    assert names(request) == [["a", "a"], ["b", "b"]]
 
 
-def test_two_full_capacity_reservations_use_different_devices(solver):
-    constraint = DeviceConstraint("cuda", ram_mb="*", compute_units="*")
+def test_spread_keeps_a_single_reservation_together():
+    request = SpreadSolver().solve([
+        ("pipeline", [DeviceConstraint(slots=1), DeviceConstraint(slots=1)]),
+    ], snapshot([device("a", 10), device("b", 10)]))
 
-    req = solver.solve([("first", [constraint]), ("second", [constraint])], DEVICES)
-
-    assert {r.allocations[0] for r in req.reservations} == {
-        DeviceAllocation(DEVICES[0]["name"], 24576, 100),
-        DeviceAllocation(DEVICES[2]["name"], 49152, 100),
-    }
-    assert [r.label for r in req.reservations] == ["first", "second"]
+    assert names(request) == [["a", "a"]]
 
 
-def test_wildcard_on_a_zero_capacity_resource_resolves_to_zero(solver):
-    req = solver.solve([
-        ("job", [DeviceConstraint(name="cpu", ram_mb="*", compute_units="*")]),
-    ], DEVICES)
+def test_spread_prefers_whole_reservations_before_avoiding_sharing():
+    request = SpreadSolver().solve([
+        ("pipeline", [DeviceConstraint(slots=4), DeviceConstraint(slots=4)]),
+        ("pinned", [DeviceConstraint(name="a", slots=1)]),
+    ], snapshot([device("a", 10), device("b", 4), device("c", 4)]))
 
-    assert req.reservations[0].allocations == (DeviceAllocation("cpu", 65536, 0),)
-
-
-@pytest.mark.parametrize("amounts", [
-    {"ram_mb": "*"}, {"compute_units": "*"},
-    {"ram_mb": "*", "compute_units": "*"},
-])
-def test_wildcards_cannot_claim_a_device_with_no_resolved_resources(solver, amounts):
-    device = dict(DEVICES[0], ram_mb=0, available_ram_mb=0,
-                  compute_units=0, available_compute_units=0)
-    original = dict(device)
-    constraint = DeviceConstraint(name=device["name"], **amounts)
-    with pytest.raises(ValueError, match="no device satisfies"):
-        solver.solve([("empty", [constraint])], [device])
-    assert device == original
+    # Splitting the pipeline across b/c avoids sharing, but keeping it whole
+    # on a takes priority. Separation is a preference, not a requirement.
+    assert names(request) == [["a", "a"], ["a"]]
 
 
-@pytest.mark.parametrize("empty_ram_mb", [0, 65536])
-def test_zero_compute_wildcard_candidate_does_not_hide_a_positive_candidate(solver, empty_ram_mb):
-    empty = dict(DEVICES[0], ram_mb=empty_ram_mb, available_ram_mb=empty_ram_mb,
-                 compute_units=0, available_compute_units=0)
-    positive = dict(DEVICES[2])
-    devices = [empty, positive]
+def test_spread_allows_sharing_when_only_one_device_fits():
+    request = SpreadSolver().solve([
+        ("first", [DeviceConstraint(slots=1)]),
+        ("second", [DeviceConstraint(slots=1)]),
+    ], snapshot([device("only", 2)]))
+
+    assert names(request) == [["only"], ["only"]]
+
+
+def test_spread_minimizes_pairwise_sharing_when_devices_must_be_shared():
+    request = SpreadSolver().solve([
+        (label, [DeviceConstraint(slots=1)]) for label in ("first", "second", "third", "fourth")
+    ], snapshot([device("a", 100), device("b", 10)]))
+
+    # Two reservations per device give two sharing pairs; three on a and
+    # one on b give three. Device order resolves otherwise equal placements.
+    assert names(request) == [["a"], ["a"], ["b"], ["b"]]
+
+
+def test_spread_distinguishes_reservations_with_equal_labels():
+    request = SpreadSolver().solve([
+        ("same", [DeviceConstraint(slots=1)]),
+        ("same", [DeviceConstraint(slots=1)]),
+    ], snapshot([device("a", 10), device("b", 10)]))
+
+    assert names(request) == [["a"], ["b"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_solver_reconsiders_earlier_choices_for_a_later_pin(solver):
+    request = solver.solve([
+        ("flexible", [DeviceConstraint(slots=4)]),
+        ("pinned", [DeviceConstraint(name="a", slots=4)]),
+    ], snapshot([device("a", 4), device("b", 8)]))
+
+    assert names(request) == [["b"], ["a"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_solver_splits_a_reservation_when_capacity_requires_it(solver):
+    request = solver.solve([
+        ("pipeline", [DeviceConstraint(slots=2), DeviceConstraint(slots=2)]),
+    ], snapshot([device("a", 2), device("b", 2)]))
+
+    assert names(request) == [["a", "b"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_solver_preserves_order_labels_claims_and_inputs(solver):
+    devices = [device("a", 10, type="accelerator", model="fast"),
+               device("b", 10, type="accelerator", model="small")]
     original = deepcopy(devices)
-    constraint = DeviceConstraint("cuda", compute_units="*")
-    req = solver.solve([("job", [constraint])], devices)
-    assert req.reservations[0].allocations == (DeviceAllocation(positive["name"], 0, 100),)
+    constraints = [DeviceConstraint(type="accelerator", model="small", slots=2),
+                   DeviceConstraint(name="a", slots=3)]
+    request = solver.solve([("pipeline", constraints), ("marker", [])], snapshot(devices))
+
+    assert request == ReserveRequest((
+        ReservationRequest("pipeline", (DeviceAllocation("b", slots=2), DeviceAllocation("a", slots=3))),
+        ReservationRequest("marker", ()),
+    ))
     assert devices == original
-    assert constraint == DeviceConstraint("cuda", compute_units="*")
+    assert constraints[0].metadata == {"type": "accelerator", "model": "small"}
+    assert constraints[0].resources == {"slots": 2}
 
 
-@pytest.mark.parametrize("zero_resource", ["ram_mb", "compute_units"])
-def test_zero_wildcard_with_another_positive_resource_is_valid(solver, zero_resource):
-    other_resource = "compute_units" if zero_resource == "ram_mb" else "ram_mb"
-    device = dict(DEVICES[0], **{zero_resource: 0, f"available_{zero_resource}": 0})
-    constraint = DeviceConstraint(name=device["name"], **{zero_resource: "*", other_resource: 1})
-    req = solver.solve([("job", [constraint])], [device])
-    assert req.reservations[0].allocations == (DeviceAllocation(device["name"], **{other_resource: 1}),)
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("constraint", [
+    DeviceConstraint(name="missing", slots=1), DeviceConstraint(type="missing", slots=1),
+    DeviceConstraint(name="a", model="other", slots=1), DeviceConstraint(slots=11),
+    DeviceConstraint(unknown=0, slots=1),
+])
+def test_no_eligible_device_is_rejected(solver, constraint):
+    with pytest.raises(ValueError, match="no device"):
+        solver.solve([("job", [constraint])], snapshot([device("a", 10)]))
 
 
-def test_wildcards_preserve_name_and_type_filters(solver):
-    with pytest.raises(ValueError, match="no device satisfies"):
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_capacity_accumulates_across_allocations_and_reservations(solver):
+    devices = [device("a", 3)]
+    original = deepcopy(devices)
+    with pytest.raises(ValueError, match="no device"):
         solver.solve([
-            ("job", [DeviceConstraint("cpu", name=DEVICES[0]["name"], ram_mb="*")]),
-        ], DEVICES)
+            ("first", [DeviceConstraint(slots=1), DeviceConstraint(slots=1)]),
+            ("second", [DeviceConstraint(slots=2)]),
+        ], snapshot(devices))
+    assert devices == original
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_all_counters_must_fit_independently(solver):
+    devices = [{"name": "a", "metadata": {}, "capacity": {"slots": 10, "tokens": 1},
+                "available": {"slots": 10, "tokens": 1}},
+               {"name": "b", "metadata": {}, "capacity": {"slots": 10, "tokens": 2},
+                "available": {"slots": 10, "tokens": 2}}]
+    request = solver.solve([
+        ("pipeline", [DeviceConstraint(slots=1, tokens=1), DeviceConstraint(slots=1, tokens=1)]),
+    ], snapshot(devices))
+    assert names(request) == [["b", "b"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("constraint", [DeviceConstraint(), DeviceConstraint(slots=0),
+                                       DeviceConstraint(name="a"), DeviceConstraint(type="worker")])
+def test_each_constraint_requires_a_positive_resource_claim(solver, constraint):
+    with pytest.raises(ValueError, match="must claim positive"):
+        solver.solve([
+            ("first", [DeviceConstraint(slots=1)]),
+            ("invalid", [constraint]),
+        ], snapshot([device("a", 2, type="worker")]))
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_marker_reservations_and_empty_requests_need_no_devices(solver):
+    assert solver.solve([], snapshot([])).reservations == ()
+    assert solver.solve([("first", []), ("second", [])], snapshot([])).reservations == (
+        ReservationRequest("first", ()), ReservationRequest("second", ()),
+    )
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_ties_follow_config_order(solver):
+    request = solver.solve([("job", [DeviceConstraint(slots=1)])],
+                           snapshot([device("z", 10), device("a", 100)]))
+    assert names(request) == [["z"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_resource_renaming_and_unit_scaling_preserve_placement(solver):
+    request = solver.solve([
+        ("first", [DeviceConstraint(slots=4), DeviceConstraint(slots=6)]),
+    ], snapshot([device("a", 4), device("b", 10)]))
+    renamed = [{"name": "a", "metadata": {}, "capacity": {"custom": 400}, "available": {"custom": 400}},
+               {"name": "b", "metadata": {}, "capacity": {"custom": 1000}, "available": {"custom": 1000}}]
+    scaled = solver.solve([
+        ("first", [DeviceConstraint(custom=400), DeviceConstraint(custom=600)]),
+    ], snapshot(renamed))
+    assert names(request) == names(scaled) == [["b", "b"]]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("budgets", [(2, 2), (3, 1), (1, 1)])
+@pytest.mark.parametrize("existing", [(), ((0,),), ((0, 0, 1), (1,))])
+@pytest.mark.parametrize("groups", [((1,), (1,), (1,)), ((1, 1), (1,)),
+                                    ((2,), (1, 1)), ((0, 0), (1,)), ((), (1, 1))])
+def test_policy_matches_exhaustive_small_placements(solver, budgets, existing, groups):
+    """Independent enumeration checks feasibility, optimality, and tie order."""
+    claims = [amount for group in groups for amount in group]
+    feasible = []
+    for assignment in product(range(len(budgets)), repeat=len(claims)):
+        if any(amount <= 0 for amount in claims) or any(sum(amount for amount, target in zip(claims, assignment) if target == d) > budget
+               for d, budget in enumerate(budgets)):
+            continue
+        footprints = [set(targets) for targets in existing]
+        offset = 0
+        for group in groups:
+            footprints.append(set(assignment[offset:offset + len(group)]))
+            offset += len(group)
+        if isinstance(solver, ConsolidateSolver):
+            score = (len(set().union(*footprints)),)
+        else:
+            sharing = sum(len(a & b) for i, a in enumerate(footprints) for b in footprints[i + 1:])
+            score = (sum(map(len, footprints)), sharing)
+        feasible.append((score, assignment))
+
+    specs = [(str(i), [DeviceConstraint(slots=amount) for amount in group]) for i, group in enumerate(groups)]
+    devices = [device(str(i), budget) for i, budget in enumerate(budgets)]
+    status = snapshot(devices, [active(*(str(target) for target in targets)) for targets in existing])
+    if not feasible:
+        with pytest.raises(ValueError, match="no device|must claim positive"):
+            solver.solve(specs, status)
+    else:
+        expected = min(feasible)[1]
+        result = solver.solve(specs, status)
+        assert tuple(int(a.name) for r in result.reservations for a in r.allocations) == expected

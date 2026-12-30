@@ -13,7 +13,8 @@ from reserved.core import (
     ReserveRequest,
     DeviceAllocation,
     StatusResult,
-    DeviceStatus,
+    Device,
+    DeviceAvailability,
     ReservationStatus,
 )
 from reserved.protocol import (
@@ -89,7 +90,7 @@ class TestReserveRequestWire:
         req = wire_to_reserve_request(obj)
         assert req.reservations[0].label == "lora"
         assert req.reservations[0].allocations[0].name == "cuda:GPU-00000000-0000-0000-0000-000000000001"
-        assert req.reservations[0].allocations[0].ram_mb == 2048
+        assert req.reservations[0].allocations[0].resources["ram_mb"] == 2048
 
     def test_serialize_deserialize_roundtrip(self):
         req = self._make_request()
@@ -98,7 +99,7 @@ class TestReserveRequestWire:
         req2 = wire_to_reserve_request(obj)
         assert req2.reservations[0].label == req.reservations[0].label
         assert req2.reservations[0].allocations[0].name == req.reservations[0].allocations[0].name
-        assert req2.reservations[0].allocations[0].ram_mb == req.reservations[0].allocations[0].ram_mb
+        assert req2.reservations[0].allocations[0].resources["ram_mb"] == req.reservations[0].allocations[0].resources["ram_mb"]
 
     def test_multi_reservation_roundtrip(self):
         req = ReserveRequest(reservations=(
@@ -161,13 +162,10 @@ class TestStatusResultWire:
     def _make_status(self) -> StatusResult:
         return StatusResult(
             devices=(
-                DeviceStatus(
-                    name="cuda:GPU-00000000-0000-0000-0000-000000000000",
-                    type="cuda",
-                    ram_mb=24576,
-                    available_ram_mb=16384,
-                    compute_units=100,
-                    available_compute_units=50,
+                DeviceAvailability(
+                    device=Device("cuda:GPU-00000000-0000-0000-0000-000000000000",
+                                  {"type": "cuda"}, {"ram_mb": 24576, "compute_units": 100}),
+                    available={"ram_mb": 16384, "compute_units": 50},
                 ),
             ),
             reservations=(
@@ -191,8 +189,8 @@ class TestStatusResultWire:
         obj = json.loads(data)
         d = obj["devices"][0]
         assert d["name"] == "cuda:GPU-00000000-0000-0000-0000-000000000000"
-        assert d["available_ram_mb"] == 16384
-        assert d["available_compute_units"] == 50
+        assert d["available"]["ram_mb"] == 16384
+        assert d["available"]["compute_units"] == 50
 
     def test_reservation_fields(self):
         data = status_result_to_wire(self._make_status())

@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -15,7 +16,6 @@ from threading import Barrier
 import pytest
 
 from reserved import sdk
-from reserved.core import DeviceAllocation, ReservationRequest, ReserveRequest
 from reserved.sdk import client
 from tests.cuda_support import cuda_name, fake_torch
 
@@ -117,17 +117,27 @@ def test_invalid_grant_metadata_leaves_inherited_descriptor_unclaimed(handoff, m
             "", "null", "[{}]",
             '[{"device_name":"cuda:2"}]',
             '[{"name":2,"ram_mb":0,"compute_units":0}]',
-            '[{"name":"cpu"}]',
             '[{"name":"cpu","ram_mb":"1024","compute_units":0}]',
             '[{"name":"cpu","ram_mb":1024,"compute_units":true}]',
-            '[{"name":"cuda:2","ram_mb":0,"compute_units":0}]',
-            '[{"name":"cuda:gpu","ram_mb":0,"compute_units":0}]',
         ):
             monkeypatch.setenv("RESERVED_GRANTED_ALLOCATIONS", malformed)
             with pytest.raises(sdk.ReservationError, match="RESERVED_GRANTED_ALLOCATIONS"):
                 sdk.adopt_inherited_lease()
             assert os.environ["RESERVED_FD"] == str(fd)
             os.fstat(fd)
+
+
+@pytest.mark.parametrize("name", ["mutex", "cuda:2", "cuda:gpu"])
+def test_inherited_lease_accepts_opaque_device_names(handoff, monkeypatch, name):
+    worker, daemon = socket.socketpair()
+    with worker, daemon:
+        handoff(worker.detach())
+        monkeypatch.setenv("RESERVED_GRANTED_ALLOCATIONS", json.dumps([{"name": name}]))
+        with sdk.adopt_inherited_lease() as lease:
+            assert lease.devices == [sdk.DeviceAllocation(name)]
+            lease.check()
+        daemon.settimeout(2)
+        assert daemon.recv(1) == b""
 
 
 def test_concurrent_adoption_has_one_owner(handoff):
@@ -161,15 +171,21 @@ def test_concurrent_adoption_has_one_owner(handoff):
 
 
 @pytest.fixture
-def daemon_env():
+def daemon_process():
     # Keep the Unix socket path short enough for macOS and Linux.
     with tempfile.TemporaryDirectory(prefix="reserved-test-", dir="/tmp") as directory:
         socket_path = str(Path(directory) / "daemon.sock")
         config = Path(directory) / "devices.json"
         config.write_text(json.dumps({"devices": [
-            {"name": "cpu", "type": "cpu", "ram_mb": 1024, "compute_units": 8},
+            {"name": "cpu", "type": "cpu", "ram_mb": 1024},
             {"name": CUDA2, "type": "cuda", "ram_mb": 1024},
             {"name": CUDA5, "type": "cuda", "ram_mb": 1024},
+            {"name": "api", "type": "service", "model": "example", "concurrency": 2},
+            {"name": "mutex"},
+            {"name": "zero", "slots": 0},
+            {"name": "slots-only", "slots": 2},
+            {"name": "type-counter", "type": 2},
+            {"name": "cuda:custom", "slots": 2},
         ]}))
         env = {**os.environ, "RESERVED_SOCKET": socket_path}
         env.pop("LISTEN_FDS", None)
@@ -189,197 +205,71 @@ def daemon_env():
                         if time.monotonic() >= deadline:
                             raise
                         time.sleep(0.01)
-                yield env
+                yield env, daemon, config
             finally:
                 daemon.terminate()
                 daemon.communicate(timeout=5)
 
 
-def test_sdk_wildcards_claim_and_return_full_configured_capacity(daemon_env):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    initial_devices = client._query_status(socket_path)["devices"]
-    with sdk.Reservation(
-        "whole", sdk.DeviceConstraint(name="cpu", ram_mb="*", compute_units="*"),
-        socket_path=socket_path,
-    ) as lease:
-        assert lease.devices == [sdk.DeviceAllocation("cpu", 1024, 8)]
-        status = client._query_status(socket_path)
-        cpu = next(d for d in status["devices"] if d["name"] == "cpu")
-        assert (cpu["available_ram_mb"], cpu["available_compute_units"]) == (0, 0)
-        lease.check()
-
-    _wait_for_no_reservations(socket_path)
-    assert client._query_status(socket_path)["devices"] == initial_devices
+@pytest.fixture
+def daemon_env(daemon_process):
+    return daemon_process[0]
 
 
-def test_launcher_passes_resolved_wildcard_amounts_to_worker(daemon_env):
-    result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "whole", "name=cpu,ram=*,compute=*",
-         "--", sys.executable, "-c",
-         "import os; print(os.environ['RESERVED_GRANTED_ALLOCATIONS'])"],
-        env=daemon_env, capture_output=True, text=True, timeout=10,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == [{"name": "cpu", "ram_mb": 1024, "compute_units": 8}]
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    _wait_for_no_reservations(socket_path)
-    cpu = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == "cpu")
-    assert (cpu["available_ram_mb"], cpu["available_compute_units"]) == (1024, 8)
-
-
-def test_sdk_full_ram_claim_allows_a_zero_compute_wildcard(daemon_env):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    initial_devices = client._query_status(socket_path)["devices"]
-    with sdk.Reservation(
-        "whole", sdk.DeviceConstraint(name=CUDA2, ram_mb="*", compute_units="*"),
-        socket_path=socket_path,
-    ) as lease:
-        assert lease.devices == [sdk.DeviceAllocation(CUDA2, 1024, 0)]
-        device = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == CUDA2)
-        assert (device["available_ram_mb"], device["available_compute_units"]) == (0, 0)
-        lease.check()
-    _wait_for_no_reservations(socket_path)
-    assert client._query_status(socket_path)["devices"] == initial_devices
-
-
-def test_sdk_zero_wildcard_rejects_the_whole_request(daemon_env):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    before = client._query_status(socket_path)
-    valid = sdk.Reservation("valid", sdk.DeviceConstraint(name="cpu", ram_mb=1))
-    empty = sdk.Reservation("empty", sdk.DeviceConstraint(name=CUDA2, compute_units="*"))
-    try:
-        with pytest.raises(sdk.ReservationError, match="no device satisfies"):
-            sdk.Request(valid, empty, socket_path=socket_path).acquire()
-        assert valid.reservation_id is None
-        assert empty.reservation_id is None
-        assert client._query_status(socket_path) == before
-    finally:
-        valid.release()
-        empty.release()
-
-
-def test_launcher_rejects_a_zero_wildcard_without_running_the_worker(daemon_env):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    before = client._query_status(socket_path)
-    result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "empty", f"name={CUDA2},compute=*",
-         "--", sys.executable, "-c", "print('worker ran')"],
-        env=daemon_env, capture_output=True, text=True, timeout=10,
-    )
-    assert result.returncode == 1
-    assert "no device satisfies" in result.stderr
-    assert result.stdout == ""
-    assert client._query_status(socket_path) == before
-
-
-@pytest.mark.parametrize("resource", ["ram_mb", "compute_units"])
-def test_daemon_rechecks_full_capacity_claim_after_a_stale_snapshot(
-    daemon_env, monkeypatch, resource,
-):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    snapshot = client._query_status(socket_path)
-    with sdk.Reservation(
-        "other", sdk.DeviceConstraint(name="cpu", **{resource: 1}), socket_path=socket_path,
-    ):
-        before = client._query_status(socket_path)
-        with monkeypatch.context() as patch:
-            patch.setattr(client, "_query_status", lambda path: snapshot)
-            with pytest.raises(sdk.ReservationError, match="insufficient"):
-                with sdk.Reservation(
-                    "whole", sdk.DeviceConstraint(name="cpu", ram_mb="*", compute_units="*"),
-                    socket_path=socket_path,
-                ):
-                    pytest.fail("the daemon granted a full claim against occupied capacity")
-
-        assert client._query_status(socket_path) == before
-    _wait_for_no_reservations(socket_path)
+def test_restart_invalidates_custom_lease_without_restoring_it(daemon_process):
+    env, daemon, config = daemon_process
+    socket_path = env["RESERVED_SOCKET"]
+    with sdk.Reservation("lost", sdk.DeviceConstraint(name="api", concurrency=2), socket_path=socket_path) as lease:
+        daemon.terminate()
+        daemon.communicate(timeout=5)
+        with pytest.raises(sdk.ReservationExpiredError):
+            lease.check()
+        with subprocess.Popen(
+            [sys.executable, "-m", "reserved.daemon", "--config", str(config)],
+            env=env, stderr=subprocess.PIPE, text=True,
+        ) as restarted:
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        status = client._query_status(socket_path)
+                        break
+                    except sdk.DaemonNotRunningError:
+                        assert restarted.poll() is None
+                        assert time.monotonic() < deadline
+                        time.sleep(0.01)
+                assert status["reservations"] == []
+                api = next(d for d in status["devices"] if d["name"] == "api")
+                assert api["available"] == {"concurrency": 2}
+                with pytest.raises(sdk.ReservationExpiredError):
+                    lease.check()
+            finally:
+                restarted.terminate()
+                restarted.communicate(timeout=5)
 
 
 @pytest.mark.parametrize("mode", ["normal", "exception"])
 def test_adopts_and_releases_real_launcher_lease(daemon_env, mode):
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", "name=cpu,ram=1024",
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", "name=cpu,ram_mb=1024",
          "--", sys.executable, "-m", "tests.test_inherited_lease", mode],
         env=daemon_env, capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_daemon_rejects_empty_device_claim_without_sending_fds(daemon_env):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    before = client._query_status(socket_path)
-    request = ReserveRequest((
-        ReservationRequest("valid", (DeviceAllocation("cpu", ram_mb=1),)),
-        ReservationRequest("empty", (DeviceAllocation(CUDA2),)),
-    ))
-    response, fds = client._send_reserve(socket_path, request, num_reservations=2)
-    try:
-        assert fds == []
-        assert response["ok"] is False
-        assert "must claim positive" in response["error"]
-        assert client._query_status(socket_path) == before
-    finally:
-        for fd in fds:
-            os.close(fd)
-
-
-@pytest.mark.parametrize("acquisition", ["single", "request"])
-def test_sdk_reports_empty_device_claim_as_reservation_error(daemon_env, acquisition):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    before = client._query_status(socket_path)
-    empty = sdk.Reservation("empty", sdk.DeviceConstraint(name=CUDA2), socket_path=socket_path)
-    valid = sdk.Reservation("valid", sdk.DeviceConstraint(name="cpu", ram_mb=1))
-    try:
-        with pytest.raises(sdk.ReservationError, match="must claim positive"):
-            if acquisition == "single":
-                with empty:
-                    pass
-            else:
-                sdk.Request(valid, empty, socket_path=socket_path).acquire()
-        assert empty.reservation_id is None
-        assert valid.reservation_id is None
-        assert client._query_status(socket_path) == before
-    finally:
-        empty.release()
-        valid.release()
-
-
 def test_launcher_passes_worker_options_and_separator_through(daemon_env):
     socket_path = daemon_env["RESERVED_SOCKET"]
     worker_args = ["--help", "--socket=worker.sock", "--", "", "two words"]
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", "type=cuda,ram=768",
-         "type=cuda,ram=768", "--solver=spread", "--socket", socket_path,
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", "type=cuda,ram_mb=768",
+         "type=cuda,ram_mb=768", "--solver=spread", "--socket", socket_path,
          "--", sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))",
          *worker_args],
         env={**daemon_env, "RESERVED_SOCKET": f"{socket_path}.unused"},
         check=True, capture_output=True, text=True, timeout=10,
     )
     assert json.loads(result.stdout) == worker_args
-
-
-@pytest.mark.parametrize("solver", ["consolidate", "spread"])
-@pytest.mark.parametrize("unknown", ["rma=512", "rma=0", "rma="])
-@pytest.mark.parametrize("device_spec", ["type=cpu,ram=128", "type=cpu,ram=*,compute=*"])
-def test_launcher_rejects_unknown_constraints_without_claiming_capacity(
-    daemon_env, solver, unknown, device_spec,
-):
-    socket_path = daemon_env["RESERVED_SOCKET"]
-    before = client._query_status(socket_path)
-
-    result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "typo", f"name={CUDA2},ram=256",
-         f"{device_spec},{unknown}", f"--solver={solver}", "--", sys.executable,
-         "-c", "print('worker started')"],
-        env=daemon_env, capture_output=True, text=True, timeout=10,
-    )
-
-    assert result.returncode == 1
-    assert "no device satisfies constraint" in result.stderr
-    assert "rma" in result.stderr
-    assert result.stdout == ""
-    assert client._query_status(socket_path) == before
 
 
 def test_sdk_keeps_physical_grant_order_with_reordered_cuda_visibility(daemon_env, monkeypatch):
@@ -390,15 +280,15 @@ def test_sdk_keeps_physical_grant_order_with_reordered_cuda_visibility(daemon_en
         sdk.DeviceConstraint(name=CUDA2, ram_mb=1), socket_path=daemon_env["RESERVED_SOCKET"],
     ) as lease:
         assert lease.devices == [
-            sdk.DeviceAllocation(CUDA2, 1, 0), sdk.DeviceAllocation(CUDA5, 1, 0),
-            sdk.DeviceAllocation(CUDA2, 1, 0),
+            sdk.DeviceAllocation(CUDA2, ram_mb=1), sdk.DeviceAllocation(CUDA5, ram_mb=1),
+            sdk.DeviceAllocation(CUDA2, ram_mb=1),
         ]
         assert lease.torch_devices() == ["cuda:1", "cuda:0", "cuda:1"]
 
 
 def test_launcher_hands_physical_cuda_2_to_worker_as_logical_cuda_0(daemon_env):
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA2},ram=1",
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA2},ram_mb=1",
          "--", sys.executable, "-m", "tests.test_inherited_lease", "single-cuda"],
         env=daemon_env, capture_output=True, text=True, timeout=10,
     )
@@ -413,14 +303,14 @@ def _run_single_cuda_worker():
     assert os.environ["RESERVED_DEVICES"] == CUDA2
     assert os.environ["CUDA_VISIBLE_DEVICES"] == UUID2
     with sdk.adopt_inherited_lease() as lease:
-        assert lease.devices == [sdk.DeviceAllocation(CUDA2, 1, 0)]
+        assert lease.devices == [sdk.DeviceAllocation(CUDA2, ram_mb=1)]
         assert lease.torch_devices() == ["cuda:0"]
 
 
 def test_launcher_keeps_repeated_allocations_in_physical_grant_order(daemon_env):
     result = subprocess.run(
-        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA5},ram=1",
-         f"name={CUDA2},ram=1", f"name={CUDA5},ram=1", "--", sys.executable, "-m",
+        [sys.executable, "-m", "reserved.bin.reserve", "worker", f"name={CUDA5},ram_mb=1",
+         f"name={CUDA2},ram_mb=1", f"name={CUDA5},ram_mb=1", "--", sys.executable, "-m",
          "tests.test_inherited_lease", "repeated-cuda"],
         env=daemon_env, capture_output=True, text=True, timeout=10,
     )
@@ -435,8 +325,8 @@ def _run_repeated_cuda_worker():
     assert os.environ["CUDA_VISIBLE_DEVICES"] == f"{UUID5},{UUID2}"
     with sdk.adopt_inherited_lease() as lease:
         assert lease.devices == [
-            sdk.DeviceAllocation(CUDA5, 1, 0), sdk.DeviceAllocation(CUDA2, 1, 0),
-            sdk.DeviceAllocation(CUDA5, 1, 0),
+            sdk.DeviceAllocation(CUDA5, ram_mb=1), sdk.DeviceAllocation(CUDA2, ram_mb=1),
+            sdk.DeviceAllocation(CUDA5, ram_mb=1),
         ]
         assert lease.torch_devices() == ["cuda:0", "cuda:1", "cuda:0"]
 
@@ -453,7 +343,7 @@ def _run_launched_worker(mode):
     reservation = sdk.adopt_inherited_lease()
     assert isinstance(reservation, sdk.Reservation)
     assert reservation.reservation_id == reservation_id
-    assert reservation.devices == [sdk.DeviceAllocation("cpu", ram_mb=1024, compute_units=0)]
+    assert reservation.devices == [sdk.DeviceAllocation("cpu", ram_mb=1024)]
     assert "RESERVED_FD" not in os.environ
     assert not os.get_inheritable(fd)
 
@@ -512,6 +402,308 @@ def _wait_for_no_reservations(socket_path):
 
 def _active_ids(socket_path):
     return [entry["id"] for entry in client._query_status(socket_path)["reservations"]]
+
+
+def test_custom_capacity_rechecks_stale_plans_and_releases_independently(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    snapshot = client._query_status(socket_path)
+    constraint = sdk.DeviceConstraint(type="service", model="example", concurrency=1)
+    stale = sdk.ConsolidateSolver().solve([("stale", [constraint])], snapshot)
+    first = sdk.Reservation("first", constraint)
+    second = sdk.Reservation("second", constraint)
+    sdk.Request(first, second, socket_path=socket_path).acquire()
+    try:
+        assert first.devices == [sdk.DeviceAllocation("api", concurrency=1)]
+        response, fds = client._send_reserve(socket_path, stale, 1)
+        assert not response["ok"] and "concurrency" in response["error"]
+        assert fds == []
+        assert set(_active_ids(socket_path)) == {first.reservation_id, second.reservation_id}
+        first.release()
+        deadline = time.monotonic() + 5
+        while first.reservation_id in _active_ids(socket_path):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        second.check()
+        with sdk.Reservation("replacement", constraint, socket_path=socket_path) as replacement:
+            assert replacement.devices == [sdk.DeviceAllocation("api", concurrency=1)]
+            second.check()
+    finally:
+        first.release()
+        second.release()
+    _wait_for_no_reservations(socket_path)
+
+
+@pytest.mark.parametrize("solver, second_device", [
+    (sdk.ConsolidateSolver(), CUDA2), (sdk.SpreadSolver(), CUDA5),
+])
+def test_reservation_placement_preserves_cuda_mapping_in_parent_and_worker(
+    daemon_env, monkeypatch, solver, second_device,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch(CUDA5, CUDA2))
+    constraint = sdk.DeviceConstraint(type="cuda", ram_mb=256)
+    first = sdk.Reservation("first", constraint, constraint, solver=solver)
+    second = sdk.Reservation("second", constraint, constraint)
+    sdk.Request(first, second, socket_path=socket_path).acquire()
+    worker = """
+import json, os, sys
+from reserved import sdk
+from tests.cuda_support import fake_torch
+visible = ['cuda:' + uuid for uuid in os.environ['CUDA_VISIBLE_DEVICES'].split(',')]
+sys.modules['torch'] = fake_torch(*visible)
+with sdk.adopt_inherited_lease() as lease:
+    lease.check()
+    print(json.dumps({'names': [a.name for a in lease.devices],
+                      'mask': os.environ['CUDA_VISIBLE_DEVICES'],
+                      'torch': lease.torch_devices()}))
+"""
+    try:
+        for lease, expected in ((first, CUDA2), (second, second_device)):
+            assert [a.name for a in lease.devices] == [expected, expected]
+            logical = "cuda:1" if expected == CUDA2 else "cuda:0"
+            assert lease.torch_devices() == [logical, logical]
+            child = lease.popen([sys.executable, "-c", worker], env=daemon_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout, stderr = child.communicate(timeout=10)
+            assert child.returncode == 0, stderr
+            assert json.loads(stdout) == {
+                "names": [expected, expected], "mask": expected.partition(":")[2],
+                "torch": ["cuda:0", "cuda:0"],
+            }
+        first.release()
+        deadline = time.monotonic() + 5
+        while first.reservation_id in _active_ids(socket_path):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        second.check()
+    finally:
+        first.release()
+        second.release()
+    _wait_for_no_reservations(socket_path)
+
+
+@pytest.mark.parametrize("solver, expected", [
+    (sdk.ConsolidateSolver(), CUDA2), (sdk.SpreadSolver(), CUDA5),
+])
+@pytest.mark.parametrize("entrypoint", ["reservation", "request", "cli"])
+def test_separate_acquisitions_place_against_existing_reservations(
+    daemon_env, solver, expected, entrypoint,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    with sdk.Reservation("job-a", sdk.DeviceConstraint(type="cuda", ram_mb=100), socket_path=socket_path) as first:
+        assert [a.name for a in first.devices] == [CUDA2]
+        if entrypoint == "cli":
+            policy = "consolidate" if isinstance(solver, sdk.ConsolidateSolver) else "spread"
+            worker = """
+import json, os, sys
+from reserved import sdk
+from tests.cuda_support import fake_torch
+sys.modules['torch'] = fake_torch(*['cuda:' + uuid for uuid in os.environ['CUDA_VISIBLE_DEVICES'].split(',')])
+with sdk.adopt_inherited_lease() as lease:
+    lease.check()
+    print(json.dumps({'names': [a.name for a in lease.devices], 'torch': lease.torch_devices()}))
+"""
+            result = subprocess.run(
+                [sys.executable, "-m", "reserved.bin.reserve", "job-b", "type=cuda,ram_mb=200",
+                 "--solver", policy, "--socket", socket_path, "--", sys.executable, "-c", worker],
+                env=daemon_env, capture_output=True, text=True, timeout=10,
+            )
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout) == {"names": [expected], "torch": ["cuda:0"]}
+        else:
+            second = sdk.Reservation("job-b", sdk.DeviceConstraint(type="cuda", ram_mb=200),
+                                     solver=solver, socket_path=socket_path)
+            try:
+                if entrypoint == "request":
+                    sdk.Request(second, socket_path=socket_path).acquire()
+                else:
+                    second.__enter__()
+                assert [a.name for a in second.devices] == [expected]
+                second.check()
+            finally:
+                second.release()
+        first.check()
+    _wait_for_no_reservations(socket_path)
+    # Once old leases close, both solvers again see an idle machine.
+    with sdk.Reservation("after", sdk.DeviceConstraint(type="cuda", ram_mb=200),
+                         solver=solver, socket_path=socket_path) as after:
+        assert [a.name for a in after.devices] == [CUDA2]
+
+
+@pytest.mark.parametrize("name, claims", [
+    ("slots-only", {"slots": 1}), ("type-counter", {"type": 1}),
+])
+@pytest.mark.parametrize("entrypoint", ["sdk", "cli"])
+def test_untyped_devices_work_through_acquisition_launch_and_adoption(
+    daemon_env, name, claims, entrypoint,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    worker = """
+import json
+from reserved import sdk
+with sdk.adopt_inherited_lease() as lease:
+    lease.check()
+    print(json.dumps([{'name': a.name, 'resources': dict(a.resources)} for a in lease.devices]))
+"""
+    if entrypoint == "sdk":
+        with sdk.Reservation("untyped", sdk.DeviceConstraint(name=name, **claims), socket_path=socket_path) as lease:
+            child = lease.popen([sys.executable, "-c", worker], env=daemon_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout, stderr = child.communicate(timeout=10)
+            assert child.returncode == 0, stderr
+    else:
+        spec = ",".join([f"name={name}", *(f"{key}={value}" for key, value in claims.items())])
+        result = subprocess.run(
+            [sys.executable, "-m", "reserved.bin.reserve", "untyped", spec, "--socket", socket_path,
+             "--", sys.executable, "-c", worker],
+            env=daemon_env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        stdout = result.stdout
+    assert json.loads(stdout) == [{"name": name, "resources": claims}]
+    _wait_for_no_reservations(socket_path)
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "request", "cli"])
+@pytest.mark.parametrize("name, claims", [
+    ("mutex", {}), ("slots-only", {"slots": 0}), ("zero", {"slots": "*"}),
+    ("slots-only", {"slots": 1, "typo": 1}),
+])
+def test_unsatisfied_or_empty_claims_create_no_lease_and_do_not_launch(
+    daemon_env, entrypoint, name, claims,
+):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    constraint = sdk.DeviceConstraint(name=name, **claims)
+    if entrypoint == "cli":
+        spec = ",".join([f"name={name}", *(f"{key}={value}" for key, value in claims.items())])
+        result = subprocess.run(
+            [sys.executable, "-m", "reserved.bin.reserve", "bad", spec, "--socket", socket_path,
+             "--", sys.executable, "-c", "print('worker started')"],
+            env=daemon_env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "no device" in result.stderr or "must claim positive" in result.stderr
+    else:
+        bad = sdk.Reservation("bad", constraint, socket_path=socket_path)
+        good = sdk.Reservation("good", sdk.DeviceConstraint(name="api", concurrency=1))
+        with pytest.raises(sdk.ReservationError, match="no device|must claim positive"):
+            if entrypoint == "sdk":
+                with bad:
+                    pytest.fail("invalid constraint was granted")
+            else:
+                sdk.Request(good, bad, socket_path=socket_path).acquire()
+        assert bad.reservation_id is None and bad.devices == []
+        assert good.reservation_id is None and good.devices == []
+    assert client._query_status(socket_path) == before
+
+
+@pytest.mark.parametrize("claims", [{}, {"slots": 0}])
+def test_raw_empty_device_claim_rejects_atomic_request_without_fds(daemon_env, claims):
+    from reserved.core import DeviceAllocation, ReservationRequest, ReserveRequest
+
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    before = client._query_status(socket_path)
+    request = ReserveRequest((
+        ReservationRequest("valid", (DeviceAllocation("api", concurrency=1),)),
+        ReservationRequest("invalid", (DeviceAllocation("slots-only", **claims),)),
+    ))
+    response, fds = client._send_reserve(socket_path, request, 2)
+    assert not response["ok"]
+    assert "must claim positive" in response["error"]
+    assert fds == []
+    assert client._query_status(socket_path) == before
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk", "cli"])
+def test_wildcard_claim_is_numeric_in_grant_and_inherited_worker(daemon_env, entrypoint):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    worker = """
+import json
+from reserved import sdk
+with sdk.adopt_inherited_lease() as lease:
+    lease.check()
+    print(json.dumps([{'name': a.name, **a.resources} for a in lease.devices]))
+"""
+    if entrypoint == "sdk":
+        with sdk.Reservation("full", sdk.DeviceConstraint(name="slots-only", slots="*"),
+                             socket_path=socket_path) as lease:
+            assert lease.devices == [sdk.DeviceAllocation("slots-only", slots=2)]
+            child = lease.popen([sys.executable, "-c", worker], env=daemon_env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout, stderr = child.communicate(timeout=10)
+            assert child.returncode == 0, stderr
+    else:
+        result = subprocess.run(
+            [sys.executable, "-m", "reserved.bin.reserve", "full", "name=slots-only,slots=*",
+             "--socket", socket_path, "--", sys.executable, "-c", worker],
+            env=daemon_env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        stdout = result.stdout
+    assert json.loads(stdout) == [{"name": "slots-only", "slots": 2}]
+    _wait_for_no_reservations(socket_path)
+    device = next(d for d in client._query_status(socket_path)["devices"] if d["name"] == "slots-only")
+    assert device["available"] == device["capacity"] == {"slots": 2}
+
+
+def test_daemon_rechecks_full_configured_wildcard_after_snapshot_goes_stale(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    snapshot = client._query_status(socket_path)
+    stale = sdk.ConsolidateSolver().solve([
+        ("full", [sdk.DeviceConstraint(name="slots-only", slots="*")]),
+    ], snapshot)
+    with sdk.Reservation("part", sdk.DeviceConstraint(name="slots-only", slots=1),
+                         socket_path=socket_path) as lease:
+        before = client._query_status(socket_path)
+        response, fds = client._send_reserve(socket_path, stale, 1)
+        assert not response["ok"] and "slots" in response["error"]
+        assert fds == []
+        assert client._query_status(socket_path) == before
+        lease.check()
+    _wait_for_no_reservations(socket_path)
+
+
+def test_opaque_cuda_name_can_be_reserved_but_hardware_launch_reports_invalid_address(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    with sdk.Reservation("opaque", sdk.DeviceConstraint(name="cuda:custom", slots=1), socket_path=socket_path) as lease:
+        lease.check()
+        with pytest.raises(sdk.ReservationError, match="invalid CUDA device name"):
+            lease.child_env()
+        lease.check()  # A failed hardware mapping does not close the owner's lease.
+    _wait_for_no_reservations(socket_path)
+
+
+def test_custom_grant_survives_adoption_and_returns_capacity_after_child_crash(daemon_env):
+    socket_path = daemon_env["RESERVED_SOCKET"]
+    script = """
+import sys
+from reserved import sdk
+with sdk.adopt_inherited_lease() as lease:
+    assert lease.devices == [sdk.DeviceAllocation('api', concurrency=2)]
+    lease.check()
+    print('adopted', flush=True)
+    sys.stdin.read()
+"""
+    with sdk.Reservation("parent", sdk.DeviceConstraint(name="api", concurrency=2), socket_path=socket_path) as parent:
+        with parent.popen([sys.executable, "-c", script], env=daemon_env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+            try:
+                assert select.select([child.stdout], [], [], 5)[0], "worker did not report adoption"
+                assert child.stdout.readline() == "adopted\n"
+                parent.release()
+                assert _active_ids(socket_path) == [parent.reservation_id]
+                child.kill()
+                child.communicate(timeout=5)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate(timeout=5)
+    _wait_for_no_reservations(socket_path)
+    with sdk.Reservation("recovered", sdk.DeviceConstraint(name="api", concurrency=2), socket_path=socket_path) as recovered:
+        recovered.check()
 
 
 def _start_sdk_child(reservation, unrelated_fd, env):
@@ -678,7 +870,7 @@ def _run_sdk_child(unrelated_fd_text):
     assert os.environ["RESERVED_DEVICE"] == "cpu"
     assert os.environ["RESERVED_DEVICES"] == "cpu"
     assert json.loads(os.environ["RESERVED_GRANTED_ALLOCATIONS"]) == [
-        {"name": "cpu", "ram_mb": 1024, "compute_units": 0},
+        {"name": "cpu", "ram_mb": 1024},
     ]
     with sdk.adopt_inherited_lease() as lease:
         assert lease.reservation_id == os.environ["RESERVED_ID"]

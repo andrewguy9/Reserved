@@ -77,6 +77,17 @@ consequences explicit.
   Check nested containers: a frozen dataclass does not freeze its dictionaries.
 - [ ] Preserve SDK signatures, CLI syntax, environment variables, wire formats,
   and device-index meanings unless changing them is part of the task.
+- [ ] For open-vocabulary resource changes, audit parsing, solver objectives,
+  protocol conversion, and presentation as well as accounting. Keep resource
+  names opaque outside config generators and examples unless the requested
+  public contract explicitly gives a key meaning. State whether placement
+  policy includes existing machine reservations, incoming reservations, or
+  both. Test separate acquisitions against active leases, as well as resource
+  renaming and unit changes that should preserve placement.
+- [ ] Keep `name` as the only required device attribute. Apply value-category
+  rules uniformly to all other keys, including SDK and CLI inputs. Validate
+  hardware-address conventions in optional launch/device helpers, not generic
+  config loading, acquisition, or lease adoption.
 - [ ] Keep acquisition, use, release, and failure behavior understandable
   through the public API without exposing transport machinery.
 - [ ] Keep one coherent idea in the diff. Exclude unrelated cleanup, renaming,
